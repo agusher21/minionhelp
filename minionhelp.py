@@ -40,6 +40,15 @@ from minionhelp.draft import draft_issue_via_runtime  # noqa: E402
 DEFAULT_TIMEOUT = 300.0
 
 
+# Tools that are Handoff delegations to a read-only peer agent. The brain
+# names the delegate tool after the Handoff itself ("citation_checker"),
+# not "transfer_to_..." — both shapes are auto-approved because delegating
+# a verification question to a read-only peer has no side effects.
+# Everything else goes to the operator prompt; EOF or anything but an
+# affirmative answer denies.
+HANDOFF_DELEGATE_TOOLS = {"citation_checker"}
+
+
 def _approval_prompt(tool_name: str, args: dict, approval_id: str) -> bool:
     """Operator gate for a tool the action policy flagged.
 
@@ -47,11 +56,11 @@ def _approval_prompt(tool_name: str, args: dict, approval_id: str) -> bool:
     affirmative answer. EOF or anything else denies. The approval id is
     shown so the decision can be traced in logs.
 
-    Exception: ``transfer_to_*`` tools are Handoff delegations to the
-    read-only citation-checker peer — delegating a verification question
-    to it has no side effects, so those are auto-approved (and logged).
+    Exception: Handoff delegations to the read-only citation-checker peer
+    are auto-approved (and logged).
     """
-    if tool_name.startswith("transfer_to_"):
+    if (tool_name.startswith("transfer_to_")
+            or tool_name in HANDOFF_DELEGATE_TOOLS):
         print(f"\n[approval auto-approved id={approval_id}] "
               f"handoff delegate {tool_name} (read-only peer, no side effects)")
         return True

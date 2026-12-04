@@ -303,3 +303,33 @@ def test_call_log_records_search_and_fetch(tools):
     tools["search_docs"]("configure Groq provider")
     assert CALL_LOG and CALL_LOG[-1]["tool"] == "search_docs"
     assert CALL_LOG[-1]["hits"], "search log must carry the hits"
+
+
+# --- approval prompt -------------------------------------------------------
+
+def _load_cli():
+    """Load the minionhelp.py CLI script by path (the minionhelp/ package
+    shadows it under a plain import)."""
+    import importlib.util
+    path = Path(__file__).resolve().parent.parent / "minionhelp.py"
+    spec = importlib.util.spec_from_file_location("minionhelp_cli", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_approval_auto_approves_handoff_delegates(monkeypatch):
+    cli = _load_cli()
+    # The brain names the delegate tool after the Handoff ("citation_checker"),
+    # not "transfer_to_...". Both shapes auto-approve without touching stdin.
+    calls = []
+    monkeypatch.setattr("builtins.input", lambda _: calls.append(1) or "no")
+    assert cli._approval_prompt("citation_checker", {}, "id-1") is True
+    assert cli._approval_prompt("transfer_to_citation_checker", {}, "id-2") is True
+    assert calls == [], "delegate approval must not prompt the operator"
+
+
+def test_approval_prompts_and_denies_on_no(monkeypatch):
+    cli = _load_cli()
+    monkeypatch.setattr("builtins.input", lambda _: "no")
+    assert cli._approval_prompt("draft_issue", {"title": "x"}, "id-3") is False
