@@ -89,7 +89,10 @@ def _on_delta(_event: object) -> None:
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
-    from openminion import ProviderError, TurnTimeoutError
+    from openminion import AgentOutputValidationError, ProviderError, TurnTimeoutError
+    from minionhelp.agent import (
+        Answer, answer_from_markdown, clear_call_log, CALL_LOG, is_canned_clarify,
+    )
 
     store = DocsStore()
     try:
@@ -99,80 +102,120 @@ def cmd_ask(args: argparse.Namespace) -> int:
         return 2
     os.environ["MINIONHELP_PROVIDER"] = args.provider
     os.environ["MINIONHELP_MODEL"] = args.model
-    config_path = ensure_config(args.provider)
+    config_path = ensure_config(args.provider, args.model, args.timeout)
     print(f"[minionhelp] provider={args.provider} model={args.model} "
           f"key={key_source} session=minionhelp-{args.user}", file=sys.stderr)
-    agent = build_agent(
-        provider=args.provider, model=args.model, user=args.user,
-        config_path=config_path, store=store,
-    )
-    try:
-        with agent:
-            try:
-                result = agent.run_stream(
-                    args.question,
-                    timeout_seconds=args.timeout,
-                    approval_callback=_approval_prompt,
-                    on_delta=_on_delta,
-                )
-            except ProviderError as exc:
-                print(f"\nprovider failed: {exc.code}: {exc.message}", file=sys.stderr)
-                return 1
-            except TurnTimeoutError as exc:
-                print(f"\nturn timed out: {exc}", file=sys.stderr)
-                return 1
-            except Exception as exc:  # noqa: BLE001 - typed-output failures
-                from openminion import AgentOutputValidationError
-                if isinstance(exc, AgentOutputValidationError):
-                    print("\nmodel reply did not validate as a typed Answer.",
-                          file=sys.stderr)
-                    print(f"raw text: {exc.raw_text}", file=sys.stderr)
-                    return 1
-                raise
-            sys.stderr.write("\n")
-            print(f"[run] state={result.run_state} session={result.session_id}",
-                  file=sys.stderr)
-            # Canonical thread-resume path: a run paused for approval
-            # carries a non-completed run_state and a thread id.
-            if (result.thread_id and result.run_state
-                    and result.run_state.lower() not in
-                    ("completed", "done", "settled", "success")):
-                print("\n[pending approval] The run paused for a decision:")
-                print(result.text)
-                try:
-                    decision = input("Allow this exact action? [yes/no] ").strip()
-                except EOFError:
-                    decision = "no"
-                resolved = agent.run(decision, thread_id=result.thread_id,
-                                     timeout_seconds=args.timeout,
-                                     approval_callback=_approval_prompt)
-                print(f"[run] resolved state={resolved.run_state}", file=sys.stderr)
-                result = resolved
-            answer = result.output
-            if not isinstance(answer, Answer):
-                print("warning: model did not return a typed Answer; "
-                      "showing raw text", file=sys.stderr)
-                print("\n=== Answer (raw) ===")
-                print(result.text)
-                return 0
-            checks = verify_citations(
-                answer, model=args.model, config_path=config_path, store=store,
-                max_checks=args.verify,
-            )
-            for cit, check in zip(answer.citations, checks):
-                cit.verified = bool(check.quote_found)
-            if checks:
-                print("\n--- Citation verification ---")
-                for check in checks:
-                    status = "OK" if check.quote_found else "NOT FOUND"
-                    print(f"[{status}] {check.url} — {check.note}")
-            _print_answer(answer)
-            print(f"\n[session] {result.session_id}")
-    finally:
+
+    # One automatic retry, in a fresh session, when the brain replaces the
+    # answer with its canned task-context clarify (WHAT_WE_LEARNED #7).
+    # That failure is nondeterministic — a fresh session sometimes lands.
+    answer: Answer | None = None
+    result = None
+    fallback_used = False
+    for attempt, user in enumerate((args.user, f"{args.user}-r1")):
+        clear_call_log()
+        agent = build_agent(
+            provider=args.provider, model=args.model, user=user,
+            config_path=config_path, store=store,
+        )
         try:
-            agent.close()
-        except Exception:
-            pass
+            with agent:
+                try:
+                    result = agent.run_stream(
+                        args.question,
+                        timeout_seconds=args.timeout,
+                        approval_callback=_approval_prompt,
+                        on_delta=_on_delta,
+                    )
+                except ProviderError as exc:
+                    print(f"\nprovider failed: {exc.code}: {exc.message}",
+                          file=sys.stderr)
+                    return 1
+                except TurnTimeoutError as exc:
+                    print(f"\nturn timed out: {exc}", file=sys.stderr)
+                    return 1
+                except AgentOutputValidationError as exc:
+                    sys.stderr.write("\n")
+                    raw = exc.raw_text or ""
+                    if is_canned_clarify(raw) and attempt == 0:
+                        print("[retry] brain replaced the answer with its "
+                              "canned task-context clarify — retrying once "
+                              "in a fresh session.", file=sys.stderr)
+                        continue
+                    fallback = answer_from_markdown(raw, CALL_LOG)
+                    if fallback is None:
+                        print("\nmodel reply did not validate as a typed "
+                              "Answer, and no usable answer text came back.",
+                              file=sys.stderr)
+                        print(f"raw text: {raw}", file=sys.stderr)
+                        return 1
+                    print("\n[fallback] model returned markdown, not the "
+                          "Answer JSON — rebuilding the answer from the "
+                          "reply + the docs the agent actually fetched.",
+                          file=sys.stderr)
+                    answer = fallback
+                    fallback_used = True
+                    break
+                sys.stderr.write("\n")
+                print(f"[run] state={result.run_state} "
+                      f"session={result.session_id}", file=sys.stderr)
+                # Canonical thread-resume path: a run paused for approval
+                # carries a non-completed run_state and a thread id.
+                if (result.thread_id and result.run_state
+                        and result.run_state.lower() not in
+                        ("completed", "done", "settled", "success")):
+                    print("\n[pending approval] The run paused for a decision:")
+                    print(result.text)
+                    try:
+                        decision = input("Allow this exact action? [yes/no] ").strip()
+                    except EOFError:
+                        decision = "no"
+                    resolved = agent.run(decision, thread_id=result.thread_id,
+                                         timeout_seconds=args.timeout,
+                                         approval_callback=_approval_prompt)
+                    print(f"[run] resolved state={resolved.run_state}",
+                          file=sys.stderr)
+                    result = resolved
+                if isinstance(result.output, Answer):
+                    answer = result.output
+                else:
+                    fallback = answer_from_markdown(result.text or "", CALL_LOG)
+                    if fallback is None:
+                        print("warning: model did not return a typed Answer; "
+                              "showing raw text", file=sys.stderr)
+                        print("\n=== Answer (raw) ===")
+                        print(result.text)
+                        return 0
+                    print("\n[fallback] result was not a typed Answer — "
+                          "rebuilding from the reply + fetched docs.",
+                          file=sys.stderr)
+                    answer = fallback
+                    fallback_used = True
+                break
+        finally:
+            try:
+                agent.close()
+            except Exception:
+                pass
+    if answer is None:
+        print("error: no answer produced", file=sys.stderr)
+        return 1
+    checks = verify_citations(
+        answer, model=args.model, config_path=config_path, store=store,
+        max_checks=args.verify,
+    )
+    for cit, check in zip(answer.citations, checks):
+        cit.verified = bool(check.quote_found)
+    if checks:
+        print("\n--- Citation verification ---")
+        for check in checks:
+            status = "OK" if check.quote_found else "NOT FOUND"
+            print(f"[{status}] {check.url} — {check.note}")
+    _print_answer(answer)
+    if fallback_used:
+        print("\n[note] this answer used the markdown fallback "
+              "(typed output failed on this turn).")
+    print(f"\n[session] minionhelp-{args.user}")
     return 0
 
 
@@ -203,7 +246,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
     except RuntimeError as exc:
         print(f"error: cannot obtain a {args.provider} key: {exc}", file=sys.stderr)
         return 2
-    config_path = ensure_config(args.provider)
+    config_path = ensure_config(args.provider, args.model, args.timeout)
     print(f"[probe] provider={args.provider} model={args.model} key={key_source}",
           file=sys.stderr)
     agent = build_agent(
@@ -250,7 +293,7 @@ def cmd_draft_issue(args: argparse.Namespace) -> int:
     except RuntimeError as exc:
         print(f"error: cannot obtain a {args.provider} key: {exc}", file=sys.stderr)
         return 2
-    config_path = ensure_config(args.provider)
+    config_path = ensure_config(args.provider, args.model, args.timeout)
     print(f"[draft-issue] provider={args.provider} model={args.model} "
           f"key={key_source} (APIRuntime path)", file=sys.stderr)
     raw = draft_issue_via_runtime(

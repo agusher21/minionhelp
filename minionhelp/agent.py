@@ -67,10 +67,101 @@ class CitationCheck(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Markdown fallback (typed output is unreliable on long turns — see
+# WHAT_WE_LEARNED #6/#7)
+# ---------------------------------------------------------------------------
+
+CANNED_CLARIFY = (
+    "I could not safely update the task conditions. "
+    "Please restate the current task and its required conditions."
+)
+
+
+def is_canned_clarify(text: str) -> bool:
+    """True when the brain replaced the answer with its task-context clarify.
+
+    That text means the turn produced no answer at all — there is nothing
+    to fall back to, only a retry. Anything else is treated as a real
+    (if wrongly formatted) answer.
+    """
+    return CANNED_CLARIFY in (text or "")
+
+
+def strip_agent_prefix(text: str) -> str:
+    """Drop the brain's ``openminion: `` reply prefix, if present."""
+    text = (text or "").strip()
+    if text.lower().startswith("openminion:"):
+        text = text[len("openminion:"):].strip()
+    return text
+
+
+def answer_from_markdown(text: str, call_log: list[dict]) -> Answer | None:
+    """Build a structured Answer from a markdown reply + the tool-call log.
+
+    Returns None for the canned clarify (no answer exists). Otherwise the
+    answer text is used verbatim and citations are rebuilt from the docs
+    the agent actually fetched during the turn (fetch_doc URLs first,
+    then search_docs top hits) — deterministic, and more trustworthy than
+    citations a model invents. Confidence is capped at 0.5 and the
+    fallback is declared in open_questions, so a fallback answer is never
+    mistaken for a clean typed one.
+    """
+    body = strip_agent_prefix(text)
+    if is_canned_clarify(body):
+        return None
+    if not body:
+        return None
+    # A brain stop notice is not an answer ("Stopped: turn time limit
+    # reached (300s/300s)...") — there is nothing to fall back to.
+    if body.startswith("Stopped:") or "turn time limit reached" in body \
+            or "turn step limit reached" in body:
+        return None
+    citations: list[Citation] = []
+    seen: set[str] = set()
+
+    def _clean_quote(quote: str) -> str:
+        # The snapshot pages carry a "Source: <url>" header line; it is
+        # provenance, not a quote — drop it before using the text.
+        lines = [ln for ln in quote.splitlines()
+                 if not ln.strip().lower().startswith("source:")]
+        return " ".join(" ".join(lines).split())[:200]
+
+    def _add(url: str, quote: str) -> None:
+        if len(citations) >= 3:
+            return
+        url = str(url or "")
+        quote = _clean_quote(str(quote or ""))
+        if url and url not in seen and quote:
+            seen.add(url)
+            citations.append(Citation(url=url, quote=quote))
+
+    # fetch_doc entries first: their quotes are real page text. Then the
+    # search_docs top hits (their snippets are snapshot excerpts).
+    for entry in call_log:
+        if entry.get("tool") == "fetch_doc":
+            _add(str(entry.get("url") or ""), str(entry.get("text") or ""))
+    for entry in call_log:
+        if entry.get("tool") == "search_docs":
+            for hit in entry.get("hits") or []:
+                _add(str(hit.get("url") or ""), str(hit.get("snippet") or ""))
+    return Answer(
+        answer=body,
+        citations=citations,
+        confidence=0.5,
+        open_questions=[
+            "Typed output fell back to markdown parsing: the model returned "
+            "markdown instead of the Answer JSON on this turn "
+            "(see WHAT_WE_LEARNED #6).",
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
 # Config: the project-local agents.json the SDK requires
 # ---------------------------------------------------------------------------
 
-def ensure_config(provider: str, project_root: Path | None = None) -> Path:
+def ensure_config(provider: str, model: str = "", timeout_seconds: int = 300,
+                  project_root: Path | None = None) -> Path:
     """Ensure a project-local OpenMinion config exists; return its path.
 
     OpenMinion 0.1.25 raises ``ConfigManagerError: config file not found:
@@ -79,6 +170,16 @@ def ensure_config(provider: str, project_root: Path | None = None) -> Path:
     ``openminion config init`` once, with OPENMINION_HOME pointed inside
     the project so all state (config + sqlite session DB) stays local.
     The generated config holds no secrets — provider keys come from env.
+
+    Provider switching (verified live 2026-12-04): ``Agent(model=...)``
+    overrides the MODEL but not the PROVIDER — the provider is read from
+    the default agent entry in agents.json
+    (``factory._resolve_default_provider_name``). Asking for
+    ``--provider openrouter`` while the config still says ``groq`` fails
+    with "Groq provider selected but API key is missing", even with a
+    valid OpenRouter key in the environment. So this also patches the
+    config: every agent entry gets ``provider`` set, and the provider's
+    own ``model`` is set to the requested model.
     """
     root = Path(project_root) if project_root else PROJECT_ROOT
     home = root / ".openminion-home"
@@ -107,17 +208,47 @@ def ensure_config(provider: str, project_root: Path | None = None) -> Path:
             raise RuntimeError(
                 f"openminion config init failed: {proc.stderr.strip() or proc.stdout.strip()}"
             )
+    # Patch the provider (and model) into the config on every run, so
+    # switching --provider actually switches the SDK's provider.
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        for agent_entry in cfg.get("agents", {}).values():
+            if isinstance(agent_entry, dict):
+                agent_entry["provider"] = provider
+        if model and isinstance(cfg.get("providers", {}).get(provider), dict):
+            cfg["providers"][provider]["model"] = model
+        # The brain has its own internal turn clock
+        # (runtime.brain_turn_timeout_seconds, default 300) that kills a
+        # turn before the CLI's --timeout is reached — the turn then ends
+        # with "Stopped: turn time limit reached (300s/300s)" as its
+        # answer. Raise it to the timeout the operator asked for.
+        if isinstance(cfg.get("runtime"), dict):
+            cfg["runtime"]["brain_turn_timeout_seconds"] = int(timeout_seconds)
+        config_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    except (OSError, ValueError) as exc:  # noqa: BLE001 - config stays as-is
+        print(f"[minionhelp] warning: could not patch provider into config: {exc}",
+              file=sys.stderr)
     # Also drop a copy at the project-local path the SDK looks for first.
     local = root / ".openminion" / "agents.json"
-    if not local.exists():
-        local.parent.mkdir(parents=True, exist_ok=True)
-        local.write_text(config_path.read_text(encoding="utf-8"), encoding="utf-8")
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_text(config_path.read_text(encoding="utf-8"), encoding="utf-8")
     return local
 
 
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
+
+# Per-turn log of the docs tools the agent actually called. The CLI reads it
+# after a turn to rebuild citations when the model returns markdown instead
+# of the typed Answer (see answer_from_markdown). Cleared at the start of
+# each ask; entries are plain dicts, never model output.
+CALL_LOG: list[dict] = []
+
+
+def clear_call_log() -> None:
+    del CALL_LOG[:]
+
 
 def make_tools(store: DocsStore, config_path: Path):
     """Build MinionHelp's tool set bound to one docs store + config path."""
@@ -130,6 +261,7 @@ def make_tools(store: DocsStore, config_path: Path):
         a snippet. Use this FIRST for any how-to or what-is question.
         """
         hits = store.search(query, top_n=5)
+        CALL_LOG.append({"tool": "search_docs", "query": query, "hits": hits})
         if not hits:
             return json.dumps({"hits": [], "note": "no snapshot page matched"})
         return json.dumps({"hits": hits}, ensure_ascii=False)
@@ -142,9 +274,11 @@ def make_tools(store: DocsStore, config_path: Path):
         check whether a live page differs from the snapshot.
         """
         try:
-            return fetch_doc_live(url)
+            text = fetch_doc_live(url)
         except Exception as exc:  # noqa: BLE001 - surfaced to the model
-            return f"fetch failed for {url}: {exc}"
+            text = f"fetch failed for {url}: {exc}"
+        CALL_LOG.append({"tool": "fetch_doc", "url": url, "text": text[:400]})
+        return text
 
     @tool(min_scope="READ_ONLY", idempotent=True)
     def check_version() -> str:
@@ -222,7 +356,24 @@ def make_tools(store: DocsStore, config_path: Path):
 MAIN_INSTRUCTIONS = """You are MinionHelp, a support copilot for developers building
 with the OpenMinion Python SDK (0.1.25) and Cortensor.
 
+YOUR FINAL ANSWER MUST BE ONE JSON OBJECT AND NOTHING ELSE — no preamble,
+no markdown, no fences, no commentary, no headings. Exact shape:
+{"answer": "<plain-language answer>", "citations": [{"url": "<source url>",
+"quote": "<short exact quote from that page>"}], "confidence": 0.0-1.0,
+"open_questions": ["<anything the docs did not cover>"]}
+Use [] for citations only when no page covers the question at all. A
+markdown answer is a failure — the caller can only read JSON.
+
 Workflow for every question:
+0. The brain tracks this task through a task_update argument on your tool
+   calls. On your FIRST tool call in this response, include task_update:
+   {"operation": "start", "expected_revision": 0, "user_quote": "<copy the
+   user's question word for word, punctuation included>", "objective": "<one
+   short sentence: what the user wants>"}. Include task_update on exactly
+   one tool call per response. Without it the brain discards your answer
+   and asks the user to restate the task. (On a later turn in the same
+   session use operation "update" with the revision from the CURRENT TASK
+   message instead of "start".)
 1. Call search_docs FIRST with the question's key terms. Read the snippets.
 2. Call fetch_doc on the most relevant page for exact wording when the
    answer needs detail or when the snapshot may be stale.
@@ -238,8 +389,11 @@ Workflow for every question:
    actual). The draft is approval-gated: the operator must approve it
    before it counts as accepted. Never claim an issue was filed — drafts
    are never filed by this agent.
-6. Return the typed Answer: answer, citations, confidence (0-1), and any
-   open_questions.
+6. Give the final answer as the typed Answer (the JSON object at the top
+   of these instructions: answer, citations, confidence, open_questions).
+   (The SDK does not show the Pydantic schema to the model — see
+   openminion#853 — so this explicit shape is what makes the typed
+   output reliable.)
 """
 
 CHECKER_INSTRUCTIONS = """You verify citations. For each citation you are given,
@@ -341,6 +495,15 @@ def verify_citations(
                         url=cit.url, quote_found=False,
                         note=f"checker failed: {exc}",
                     ))
+                except Exception as exc:  # noqa: BLE001 - checker validation
+                    from openminion import AgentOutputValidationError
+                    if isinstance(exc, AgentOutputValidationError):
+                        checks.append(CitationCheck(
+                            url=cit.url, quote_found=False,
+                            note="checker reply did not validate as a typed check",
+                        ))
+                    else:
+                        raise
     finally:
         try:
             checker.close()

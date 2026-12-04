@@ -30,7 +30,7 @@ Full repro details: `minionhelp/probes.py` and `python minionhelp.py probe`.
 | --- | --- | --- |
 | Groq (`groq`, `GROQ_API_KEY`) | ✅ works | Model `openai/gpt-oss-120b` verified live. The documented default `llama-3.3-70b-versatile` is **gone** — Groq returns 404 "model does not exist" (see WHAT_WE_LEARNED). |
 | Groq via httpx + VM egress proxy | ⚠️ works after a fix | httpx raises `InvalidURL: Invalid port: ':1]'` on the stock `no_proxy` list (IPv6 bracketed entries). MinionHelp sanitises `no_proxy`/`NO_PROXY` at startup — see `minionhelp/auth.py`. |
-| OpenRouter (`openrouter`, `OPENROUTER_API_KEY`) | ⏳ fallback, untested live | Wired in (`--provider openrouter`, default model `nvidia/nemotron-3-ultra-550b-a55b:free`) but not exercised against a live key in this build. |
+| OpenRouter (`openrouter`, `OPENROUTER_API_KEY`) | ⚠️ works, model-dependent | Wired in (`--provider openrouter`, default model `nvidia/nemotron-3-ultra-550b-a55b:free`). Tested live 4 Dec: first failed on provider selection — the SDK reads the provider from the config's default agent, not from `Agent(model=...)` (fixed in `ensure_config`, see WHAT_WE_LEARNED #5). Then Nemotron 3 Ultra returned a good markdown answer but not the typed JSON, failing validation twice — dropped for the demo (see WHAT_WE_LEARNED #6). |
 | Cortensor Portal (`cortensor-portal`) | ⏭️ not attempted | Docs warn it is experimental/slow with no auto-retry; access is Discord-coordinated. Not needed for the core score. |
 | Cortensor Router (`cortensor-router`) | ⏭️ not attempted | Needs a local router on 127.0.0.1:8080; not available on this VM. |
 

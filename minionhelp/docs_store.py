@@ -100,6 +100,10 @@ class DocsStore:
 
 def _snippet(text: str, terms: list[str], width: int = 240) -> str:
     for line in text.splitlines():
+        # Snapshot pages carry a "Source: <url>" header line; it is
+        # provenance, not content — never use it as the snippet.
+        if line.strip().lower().startswith("source:"):
+            continue
         low = line.lower()
         if any(t in low for t in terms) and len(line.strip()) > 20:
             line = line.strip()

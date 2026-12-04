@@ -209,3 +209,97 @@ def test_ensure_config_creates_project_config(tmp_path, monkeypatch):
     # The config names the env var (api_key_env) but holds no key value.
     assert data["providers"]["groq"]["api_key"] == ""
     assert data["providers"]["groq"]["api_key_env"] == "GROQ_API_KEY"
+
+
+def test_ensure_config_patches_provider_and_model(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENMINION_HOME", raising=False)
+    config_path = ensure_config("groq", "openai/gpt-oss-120b", project_root=tmp_path)
+    data = json.loads(config_path.read_text())
+    assert data["agents"]["openminion"]["provider"] == "groq"
+    assert data["providers"]["groq"]["model"] == "openai/gpt-oss-120b"
+    # The brain's own turn clock (default 300s) must follow the timeout
+    # the operator asked for, or it kills the turn first.
+    assert data["runtime"]["brain_turn_timeout_seconds"] == 300
+    config_path = ensure_config("groq", "openai/gpt-oss-120b", 600,
+                                project_root=tmp_path)
+    data = json.loads(config_path.read_text())
+    assert data["runtime"]["brain_turn_timeout_seconds"] == 600
+    # Switching provider patches the same config (SDK reads the provider
+    # from the default agent entry, not from Agent(model=...)).
+    config_path = ensure_config(
+        "openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free",
+        project_root=tmp_path,
+    )
+    data = json.loads(config_path.read_text())
+    assert data["agents"]["openminion"]["provider"] == "openrouter"
+    assert data["providers"]["openrouter"]["model"] == (
+        "nvidia/nemotron-3-ultra-550b-a55b:free"
+    )
+
+
+# --- markdown fallback -----------------------------------------------------
+
+def test_is_canned_clarify():
+    from minionhelp.agent import CANNED_CLARIFY, is_canned_clarify
+    assert is_canned_clarify(CANNED_CLARIFY)
+    assert is_canned_clarify("openminion: " + CANNED_CLARIFY)
+    assert not is_canned_clarify("Use `openminion config init` to fix it.")
+    assert not is_canned_clarify("")
+
+
+def test_answer_from_markdown_builds_citations_from_call_log():
+    from minionhelp.agent import answer_from_markdown
+    log = [
+        {"tool": "fetch_doc", "url": "https://example.com/a",
+         "text": "Cortensor provider setup uses CORTENSOR_API_KEY."},
+        {"tool": "search_docs", "query": "cortensor",
+         "hits": [{"url": "https://example.com/b", "snippet": "Providers page"}]},
+        {"tool": "fetch_doc", "url": "https://example.com/a",
+         "text": "duplicate url, must dedupe"},
+    ]
+    ans = answer_from_markdown(
+        "openminion: # Setup\nUse the Cortensor provider.", log)
+    assert ans is not None
+    assert ans.answer.startswith("# Setup")
+    assert "openminion:" not in ans.answer
+    assert len(ans.citations) == 2
+    assert ans.citations[0].url == "https://example.com/a"
+    assert ans.confidence == 0.5
+    assert any("fell back" in q for q in ans.open_questions)
+
+
+def test_answer_from_markdown_returns_none_for_canned():
+    from minionhelp.agent import CANNED_CLARIFY, answer_from_markdown
+    assert answer_from_markdown(CANNED_CLARIFY, []) is None
+    assert answer_from_markdown("openminion: " + CANNED_CLARIFY, []) is None
+    assert answer_from_markdown("", []) is None
+    # A brain stop notice is not an answer either.
+    assert answer_from_markdown(
+        "Stopped: turn time limit reached (300s/300s). Continue in a new "
+        "turn to resume, or narrow the scope.", []) is None
+
+
+def test_answer_from_markdown_prefers_fetch_quotes_and_caps_at_three():
+    from minionhelp.agent import answer_from_markdown
+    log = [
+        {"tool": "search_docs", "query": "x",
+         "hits": [{"url": f"https://example.com/s{i}",
+                   "snippet": f"search snippet {i}"} for i in range(5)]},
+        {"tool": "fetch_doc", "url": "https://example.com/f",
+         "text": "Source: https://example.com/f\nReal fetched content here."},
+    ]
+    ans = answer_from_markdown("Some markdown answer.", log)
+    assert ans is not None
+    assert len(ans.citations) == 3
+    # fetch_doc quote first, with the Source: header line stripped.
+    assert ans.citations[0].url == "https://example.com/f"
+    assert ans.citations[0].quote.startswith("Real fetched content")
+    assert "Source:" not in ans.citations[0].quote
+
+
+def test_call_log_records_search_and_fetch(tools):
+    from minionhelp.agent import CALL_LOG, clear_call_log
+    clear_call_log()
+    tools["search_docs"]("configure Groq provider")
+    assert CALL_LOG and CALL_LOG[-1]["tool"] == "search_docs"
+    assert CALL_LOG[-1]["hits"], "search log must carry the hits"

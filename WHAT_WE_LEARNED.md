@@ -63,6 +63,156 @@ a real drift would surface automatically, but in this snapshot there is
 none to report. Lesson recorded honestly: a finding is only a finding
 when it reproduces against the artifact you actually ship.
 
+### 5. `Agent(model=...)` overrides the model but NOT the provider
+
+**Repro:** with a Groq-created config, running with
+`--provider openrouter --model nvidia/nemotron-3-ultra-550b-a55b:free`
+fails immediately: `ProviderError: Groq provider selected but API key is
+missing. Set providers.groq.api_key or export GROQ_API_KEY.` — even
+though a valid OpenRouter key is in the environment. Root cause, read in
+`openminion/modules/llm/providers/factory.py`: the provider is resolved
+from the default agent entry in `agents.json`
+(`_resolve_default_provider_name` reads
+`config.agents[default_agent_id].provider`); the `model=` argument only
+reaches the provider as `override_model` in the turn payload. So the
+provider is a config property, not a call-time property. MinionHelp
+works around it by patching `agents.json` on every run
+(`minionhelp.agent.ensure_config` sets every agent entry's `provider`
+and the provider's own `model` to the requested values).
+
+**Feedback:** a builder who passes `model=` reasonably expects the
+provider to follow the model. Either the provider should be inferred
+from the model string, or `Agent(model=...)` should raise when the model
+belongs to a different provider than the config's default.
+
+### 6. Typed output is model-dependent: the schema is not shown, and some models ignore the JSON instruction
+
+**Repro:** with `output_type=Answer`, OpenRouter Nemotron 3 Ultra
+returned a good, well-structured markdown answer to the Cortensor
+config question — but not JSON — so the turn failed validation
+(`AgentOutputValidationError: Reply did not validate against Answer`),
+twice (fresh session, and again after the system prompt was given an
+explicit JSON skeleton with "return a single JSON object and nothing
+else"). Groq `openai/gpt-oss-120b` returned valid typed JSON on the same
+question shape (see the model table below). The refusal-like text
+"I could not safely update the task conditions" also appeared twice
+(once with 120b, once with Nemotron) as the raw reply on failed turns —
+it looks like a brain fallback when the turn goes sideways, not a model
+safety refusal.
+
+**Feedback:** this is issue #853 in the wild: the Pydantic schema is
+never shown to the model, so compliance depends on the model's
+willingness to follow a prose instruction. An explicit JSON skeleton in
+the instructions helps some models and not others. Showing the schema
+(or using the provider's structured-output mode where available) would
+make typed output reliable instead of model-lottery.
+
+### 7. The brain's `task_update` sidecar is ignored by the models — and it eats the answer
+
+**Repro:** on multi-tool docs questions, every model tested
+(gpt-oss-120b, gpt-oss-20b, qwen3.8-27b, Nemotron 3 Ultra) produced a
+good answer and still failed. Root cause, read in the SDK source
+(`modules/brain/loop/context/task_entry.py` + `task_context.py`): the
+brain attaches a `task_update` field to every tool schema at entry and
+requires it on exactly one tool call per response
+(`with_task_update_schema`: "Include task_update on exactly one entry
+tool call per response"). When a response has no `task_update` and a task
+is active (or an update is pending), `resolve_entry_task_update` raises
+`ValueError` and the brain replaces the model's answer with the canned
+clarify text: "I could not safely update the task conditions. Please
+restate the current task and its required conditions." Verified in the
+session DB (`.openminion-home/.openminion/state/brain/sessions.db`):
+**zero of ~20 tool calls across the bench runs carried a `task_update`
+argument** — the models never emit it, even though the schema
+description tells them to. The stored assistant turns confirm the two
+failure shapes: (a) the canned clarify text (120b, bench3), (b) a good
+markdown answer stored but rejected by the CLI's typed-output
+validation because it was not JSON (Nemotron, bench2).
+
+**Workaround in MinionHelp:** the system prompt now carries an explicit
+step 0 telling the model to include `task_update` on its first tool call
+(`operation: start`, `expected_revision: 0`, `user_quote` copied
+verbatim, one-line `objective`). Live result: **the models still never
+emit `task_update`** (session DB: 0 of ~25 tool calls across all bench
+runs) — the instruction does not get followed. But the failure is
+nondeterministic: the same question sometimes lands as a markdown answer
+and sometimes as the canned clarify. So the CLI now (a) retries once in
+a fresh session when the canned clarify appears, and (b) falls back to a
+structured answer rebuilt from the reply + the docs the agent actually
+fetched when the model returns markdown instead of JSON
+(`minionhelp.agent.answer_from_markdown`, citations capped at 3, real
+page text, confidence 0.5, fallback declared). Both fired live on the
+Cortensor-provider question: attempt 1 canned, retry produced markdown,
+fallback rebuilt it with genuine citations. The fallback also rejects
+brain stop notices ("Stopped: turn time limit reached...") as answers.
+
+**Feedback:** the failure is silent and misleading: the user sees a
+request to restate their task when the real problem is a missing
+internal bookkeeping field the model was never effectively told to
+provide. The brain should either fill `task_update` itself from the
+user input (it already has the verbatim text) or surface the real
+cause instead of a clarify question.
+
+### 8. The brain has its own 300s turn clock, separate from the `run()` timeout
+
+**Repro:** a docs turn with `--timeout 600` still died at exactly 300s:
+the turn's answer became "Stopped: turn time limit reached (300s/300s).
+Continue in a new turn to resume, or narrow the scope." Root cause:
+`runtime.brain_turn_timeout_seconds` in `agents.json` (default 300),
+read by the brain runner's tick budget — the `timeout_seconds` passed
+to `Agent.run()` is only the outer bound. MinionHelp patches
+`brain_turn_timeout_seconds` to the operator's `--timeout` on every run
+(`ensure_config`). Verified: the config now reads 600 and the re-run
+passed 300s without the stop notice.
+
+### 9. The model invents config details even when the docs are in front of it
+
+**Repro (live, 4 Dec, gpt-oss-120b, Cortensor-provider question):** the
+answer told the user to edit `openminion.json` (the real file is
+`agents.json`), set `"base_url": "https://api.cortensor.com/v1"` and
+`"model": "cortensor-large"` — none of which appear in the docs the
+agent fetched. The citations attached were genuine pages with genuine
+quotes, but the quotes do not support the invented values. The
+instruction "Never invent a URL, a version number, or an API name" was
+in the system prompt and was ignored. Citation verification did not
+catch it either: the checker peer's reply failed typed validation too
+("checker reply did not validate as a typed check"), so the one checked
+citation came back NOT FOUND and the rest stayed unverified.
+
+**Feedback:** docs-grounding is only as strong as the model's
+compliance, and on 0.1.25 with the models tested here compliance is
+poor. A citation that does not actually support the claim it is attached
+to is worse than no citation — the checker needs to compare quote
+against claim, not just re-fetch the URL.
+
+### 10. The Groq key's daily token budget does not survive a day of brain turns
+
+**Repro (live, 4 Dec, ~09:20 WIB):** after ~8 model turns, Groq
+refused `openai/gpt-oss-120b` with `RATE_LIMITED: ... tokens per day
+(TPD): Limit 20...` (org `org_01m7vt1vxyeadsr5pvg5cv7h2p`, service tier
+`on_demand`). The brain makes several LLM calls per turn (entry,
+freshness, plan, act, judge, reflect) with long contexts, so one docs
+question burns far more tokens than one chat call. The CLI surfaced the
+provider error cleanly (`provider failed: RATE_LIMITED: ...`) and exited
+non-zero; the remaining verification switched to OpenRouter Nemotron,
+which kept working. Lesson for builders: budget tokens per TURN, not
+per call — and keep a second provider wired, because the first one will
+run dry mid-demo.
+
+## Model benchmark (docs question, same question, `--verify 1`)
+
+| Model (provider) | Result | Wall time |
+| --- | --- | --- |
+| `openai/gpt-oss-120b` (Groq) | simple turn OK (68s, typed JSON valid). Docs turn: attempt 1 canned clarify → auto-retry → markdown answer → fallback rebuilt with genuine citations, exit 0. Answer hallucinated config details (see #9). | ~68s simple; ~9 min docs (retry + verify) |
+| `qwen/qwen3.8-27b` (Groq) | docs turn reached the approval gate, then failed when the gate was denied on EOF (fixed since: Handoff delegates auto-approve). Second run: canned clarify. | ~4m30s |
+| `openai/gpt-oss-20b` (Groq) | docs turn **timed out at 300s** (brain clock, since raised) | 300s+ |
+| `nvidia/nemotron-3-ultra-550b-a55b:free` (OpenRouter) | good markdown answer, **not JSON** — validation failed, twice | ~4 min |
+
+Turns are slow because the brain makes several LLM calls per turn
+(entry, freshness, plan, act, judge, reflect) plus tool calls. Demo
+model: `openai/gpt-oss-120b` (the only one that produced a usable cited
+answer on a docs question, via the retry + markdown fallback).
+
 ## Known-issue repro results (0.1.25)
 
 Probes live in `minionhelp/probes.py`; run with
