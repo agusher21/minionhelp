@@ -261,6 +261,28 @@ supports `--provider sandbase` alongside groq and openrouter.
 and has no `--base-url` flag — a builder has to discover `setup`
 separately. `config init` should accept the preset id and a base URL.
 
+### 13. A reasoning model can exhaust the brain's per-turn token budget on a docs turn
+
+**Repro (live, 4 Dec, ~11:00 WIB):** a Q1 docs turn on SandBase
+DeepSeek V4.1 Flash ended with the answer "The task, messages and
+tool schemas exceed the remaining token budget. Split the task or
+increase its budget before continuing." The same question completed
+on Groq 120b and qwen. Cause: the brain caps each turn at
+`max_total_llm_tokens=100_000` (hardcoded in
+`modules/brain/config.py`, not a config field), and a reasoning model
+spends that budget on long reasoning traces — several LLM calls per
+turn (entry, freshness, plan, act, judge, reflect), each carrying the
+growing history plus its own reasoning, add up fast. The fetched docs
+are not the problem: `fetch_doc` already truncates pages to ~4000
+chars. The budget error is raised by the request-boundary guard
+(`task_request_output_limit`) when the next call's estimated context
+no longer fits what is left. Lesson: on a reasoning model, keep docs
+turns narrow (one question, few fetches) or the turn dies with a
+budget error instead of an answer — and the CLI surfaces it as the
+answer text via the markdown fallback, which is misleading. A future
+fix: detect the budget-error text in `answer_from_markdown` and fail
+the turn instead of presenting it as an answer.
+
 ## Model benchmark (docs question, same question, `--verify 1`)
 
 | Model (provider) | Result | Wall time |

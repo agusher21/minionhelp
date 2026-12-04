@@ -7,7 +7,7 @@
 # tool choice, OpenRouter's free daily requests ran out, and Inferway's
 # free text use is restricted — SandBase is the third provider, wired
 # 4 Dec via the SDK's custom-openai-compatible preset). --timeout 600,
-# --verify 1. Turns take ~4 min on this reasoning model.
+# --verify 1 for Q1, --verify 0 for Q2/Q3 (shorter turns, less memory). Turns take ~4 min on this reasoning model.
 set -u
 STEP="${1:?step required}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,19 +37,19 @@ case "$STEP" in
             --verify 1
         ;;
     q2)
-        echo "\$ printf 'yes\n' | .venv/bin/python minionhelp.py --provider sandbase --model deepseek/deepseek-v4.1-flash:free --user demo-q2 --timeout 600 ask \"I get ConfigManagerError...\" --verify 1" | tee -a "$LOG"
+        echo "\$ printf 'yes\n' | .venv/bin/python minionhelp.py --provider sandbase --model deepseek/deepseek-v4.1-flash:free --user demo-q2b --timeout 600 ask \"I get ConfigManagerError...\" --verify 0" | tee -a "$LOG"
         printf 'yes\n' | stdbuf -oL -eL "$PY" minionhelp.py \
             --provider sandbase --model deepseek/deepseek-v4.1-flash:free \
-            --user demo-q2 --timeout 600 \
+            --user demo-q2b --timeout 600 \
             ask "I get ConfigManagerError: config file not found: .openminion/agents.json in a fresh folder. What do I do?" \
-            --verify 1 >> "$LOG" 2>&1
+            --verify 0 >> "$LOG" 2>&1
         echo "[exit=$?]" | tee -a "$LOG"
         ;;
     q3)
         run "$PY" minionhelp.py --provider sandbase --model deepseek/deepseek-v4.1-flash:free \
-            --user demo-q3 --timeout 600 \
+            --user demo-q3b --timeout 600 \
             ask "What is the difference between Agent.run and Agent.run_stream, and when does approval_callback fire?" \
-            --verify 1
+            --verify 0
         ;;
     *)
         echo "unknown step: $STEP" | tee -a "$LOG"
