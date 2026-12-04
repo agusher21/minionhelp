@@ -23,13 +23,36 @@ you ──► minionhelp.py ask "how do I configure the Cortensor provider?"
           ├─► Handoff → citation_checker peer (re-fetches each cited URL,
           │       verifies the quote is really there)
           ├─► draft_issue  (WRITE_SAFE: approval-gated; draft only, never filed)
-          └─► run_stream with live progress; ProviderError / TurnTimeoutError
-              surfaced, never swallowed
-```
+          ├─► run_stream with live progress; ProviderError / TurnTimeoutError
+          │       surfaced, never swallowed
+          ├─► one automatic retry in a fresh session when the brain replaces
+          │       the answer with its canned task-context clarify
+          └─► markdown fallback: when the model returns markdown instead of
+              the Answer JSON, the CLI rebuilds a structured answer from the
+              reply + the docs the agent actually fetched (citations capped
+              at 3, confidence 0.5, fallback declared)
 
 The issue-draft flow is also available one layer down via
 `APIRuntime.run_turn` — see `minionhelp/draft.py`
 (`minionhelp.py draft-issue --title ... --context ...`).
+
+## Providers and models (verified live 2026-12-04)
+
+Default is Groq `openai/gpt-oss-120b`. OpenRouter
+`nvidia/nemotron-3-ultra-550b-a55b:free` is the fallback
+(`--provider openrouter`). Both are free tiers with daily caps, and the
+brain makes several LLM calls per turn — on 4 Dec the Groq 120b daily
+token budget ran out mid-verification and the OpenRouter free-model
+daily request budget ran out too, so the remaining checks ran on Groq
+`qwen/qwen3.8-27b` (slower, still works). Keep a second provider wired:
+the first one will run dry mid-demo. See
+[What We Learned](WHAT_WE_LEARNED.md) #10.
+
+The config the SDK reads (`.openminion/agents.json`) is patched on
+every run: the provider comes from the config's default agent entry, not
+from `Agent(model=...)`, and the brain has its own 300s turn clock
+(`runtime.brain_turn_timeout_seconds`) that MinionHelp raises to the
+`--timeout` you pass. See [What We Learned](WHAT_WE_LEARNED.md) #5 and #8.
 
 ## Setup
 
@@ -84,7 +107,7 @@ filed), anything else to deny it. Piping `yes`/`no` on stdin works too.
 ## Tests
 
 ```bash
-pytest tests/ -q   # 31 tests, no model key needed
+pytest tests/ -q   # 36 tests, no model key needed
 ```
 
 ## Docs snapshot
@@ -110,9 +133,25 @@ python scripts/fetch_docs.py
 | `minionhelp/approval.py` | approval decision rule |
 | `docs/` | 42-page docs snapshot + manifest |
 | `scripts/fetch_docs.py` | snapshot fetcher |
-| `tests/` | pytest suite (31 tests, key-free) |
+| `tests/` | pytest suite (36 tests, key-free) |
 | `BUILDING_BLOCKS_TESTED.md` | what was tested, what worked, what did not |
 | `WHAT_WE_LEARNED.md` | findings + actionable product feedback |
+
+## Known limits (verified live — see WHAT_WE_LEARNED.md)
+
+- Typed output is model-dependent: the Pydantic schema is never shown to
+  the model (#853), so on long docs turns models return markdown instead
+  of JSON. The CLI falls back deterministically (see above) rather than
+  failing, and declares it.
+- The brain requires a `task_update` sidecar on tool calls and replaces
+  the answer with a canned clarify when it is missing — the models never
+  emit it. The CLI retries once in a fresh session.
+- The citation-checker peer itself fails typed validation on most turns,
+  so citations are usually left unverified — the quotes are real page
+  text, but the checker cannot confirm them.
+- The model can invent config details (filenames, URLs, model names)
+  even with the docs in front of it. Treat every config value in an
+  answer as a claim to check against the cited page, not as fact.
 
 ## License
 

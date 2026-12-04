@@ -199,6 +199,28 @@ which kept working. Lesson for builders: budget tokens per TURN, not
 per call — and keep a second provider wired, because the first one will
 run dry mid-demo.
 
+### 11. The APIRuntime draft path cannot run on the free tier at all
+
+**Repro (live, 4 Dec):** `minionhelp.py draft-issue` (APIRuntime path)
+failed on every free model tried: qwen3.8-27b → HTTP 413 "Request too
+large ... tokens per minute"; gpt-oss-20b → HTTP 413 likewise;
+allam-2-7b → HTTP 400 "tool calling is not supported with this model";
+gpt-oss-120b → TPD rate limit; OpenRouter Nemotron → free daily
+requests exhausted. The draft payload itself is tiny (title + context +
+one short system prompt), so the 413 comes from the brain context the
+runtime assembles around it — the session state is only ~5KB, ruled out
+by reading the session DB. The high-level `Agent` ask path works on the
+same models, so the lower-level path is specifically heavier. The
+approval flow itself is proven elsewhere (the ask path's approval gate
+fired live and an EOF denial stopped the turn; the decision rule and the
+draft-only tool are unit-tested), but the end-to-end APIRuntime draft
+with a live approval has not completed on any free model.
+
+**Feedback:** the lower-level path is the one a builder reaches for
+when the high-level agent is too slow or too opinionated — and it is
+the path that most needs a small, cheap model. If it only runs on
+paid-tier models, that should be stated in the APIRuntime docs.
+
 ## Model benchmark (docs question, same question, `--verify 1`)
 
 | Model (provider) | Result | Wall time |
