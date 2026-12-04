@@ -1,0 +1,298 @@
+"""MinionHelp — docs-grounded support copilot for OpenMinion/Cortensor builders.
+
+Usage:
+  python minionhelp.py ask "how do I configure the Cortensor provider?"
+  python minionhelp.py ask "why does Agent() fail in a fresh folder?" --user toni
+  python minionhelp.py version
+  python minionhelp.py probe
+  python minionhelp.py draft-issue --title "..." --context "..."
+
+Model keys are never stored: each run fetches a fresh short-lived vault
+surrogate (Groq by default, OpenRouter with --provider openrouter), or
+uses a *_API_KEY already present in the environment. The key value is
+never printed. Run `python minionhelp.py ask --help` for options.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+# Proxy sanitisation must happen before any httpx client is created
+# (OpenMinion uses httpx; see minionhelp.auth for why).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from minionhelp import auth  # noqa: E402
+
+auth.sanitize_proxy_env()
+
+from minionhelp.agent import (  # noqa: E402
+    Answer,
+    build_agent,
+    ensure_config,
+    verify_citations,
+)
+from minionhelp.approval import parse_approval_decision  # noqa: E402
+from minionhelp.docs_store import DocsStore  # noqa: E402
+from minionhelp.draft import draft_issue_via_runtime  # noqa: E402
+
+DEFAULT_TIMEOUT = 300.0
+
+
+def _approval_prompt(tool_name: str, args: dict, approval_id: str) -> bool:
+    """Operator gate for a tool the action policy flagged.
+
+    Shows the exact request, asks on stdin, returns True only for an
+    affirmative answer. EOF or anything else denies. The approval id is
+    shown so the decision can be traced in logs.
+
+    Exception: ``transfer_to_*`` tools are Handoff delegations to the
+    read-only citation-checker peer — delegating a verification question
+    to it has no side effects, so those are auto-approved (and logged).
+    """
+    if tool_name.startswith("transfer_to_"):
+        print(f"\n[approval auto-approved id={approval_id}] "
+              f"handoff delegate {tool_name} (read-only peer, no side effects)")
+        return True
+    print(f"\n[approval requested id={approval_id}] tool={tool_name}")
+    print("args:", json.dumps(args, ensure_ascii=False)[:1000])
+    try:
+        decision = input("Approve this exact action? [yes/no] ").strip().lower()
+    except EOFError:
+        print("[approval] no input (EOF) -> denied")
+        return False
+    approved = parse_approval_decision(decision)
+    print(f"[approval] {'approved' if approved else 'denied'}")
+    return approved
+
+
+def _print_answer(answer: Answer) -> None:
+    print("\n=== Answer ===")
+    print(answer.answer)
+    if answer.citations:
+        print("\n--- Citations ---")
+        for i, cit in enumerate(answer.citations, 1):
+            mark = "verified" if cit.verified else "unverified"
+            print(f"[{i}] ({mark}) {cit.url}")
+            print(f"    \"{cit.quote}\"")
+    print(f"\nConfidence: {answer.confidence:.2f}")
+    if answer.open_questions:
+        print("Open questions:")
+        for q in answer.open_questions:
+            print(f"  - {q}")
+
+
+def _on_delta(_event: object) -> None:
+    sys.stderr.write(".")
+    sys.stderr.flush()
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
+    from openminion import ProviderError, TurnTimeoutError
+
+    store = DocsStore()
+    try:
+        key_source = auth.ensure_provider_key(args.provider)
+    except RuntimeError as exc:
+        print(f"error: cannot obtain a {args.provider} key: {exc}", file=sys.stderr)
+        return 2
+    os.environ["MINIONHELP_PROVIDER"] = args.provider
+    os.environ["MINIONHELP_MODEL"] = args.model
+    config_path = ensure_config(args.provider)
+    print(f"[minionhelp] provider={args.provider} model={args.model} "
+          f"key={key_source} session=minionhelp-{args.user}", file=sys.stderr)
+    agent = build_agent(
+        provider=args.provider, model=args.model, user=args.user,
+        config_path=config_path, store=store,
+    )
+    try:
+        with agent:
+            try:
+                result = agent.run_stream(
+                    args.question,
+                    timeout_seconds=args.timeout,
+                    approval_callback=_approval_prompt,
+                    on_delta=_on_delta,
+                )
+            except ProviderError as exc:
+                print(f"\nprovider failed: {exc.code}: {exc.message}", file=sys.stderr)
+                return 1
+            except TurnTimeoutError as exc:
+                print(f"\nturn timed out: {exc}", file=sys.stderr)
+                return 1
+            except Exception as exc:  # noqa: BLE001 - typed-output failures
+                from openminion import AgentOutputValidationError
+                if isinstance(exc, AgentOutputValidationError):
+                    print("\nmodel reply did not validate as a typed Answer.",
+                          file=sys.stderr)
+                    print(f"raw text: {exc.raw_text}", file=sys.stderr)
+                    return 1
+                raise
+            sys.stderr.write("\n")
+            print(f"[run] state={result.run_state} session={result.session_id}",
+                  file=sys.stderr)
+            # Canonical thread-resume path: a run paused for approval
+            # carries a non-completed run_state and a thread id.
+            if (result.thread_id and result.run_state
+                    and result.run_state.lower() not in
+                    ("completed", "done", "settled", "success")):
+                print("\n[pending approval] The run paused for a decision:")
+                print(result.text)
+                try:
+                    decision = input("Allow this exact action? [yes/no] ").strip()
+                except EOFError:
+                    decision = "no"
+                resolved = agent.run(decision, thread_id=result.thread_id,
+                                     timeout_seconds=args.timeout,
+                                     approval_callback=_approval_prompt)
+                print(f"[run] resolved state={resolved.run_state}", file=sys.stderr)
+                result = resolved
+            answer = result.output
+            if not isinstance(answer, Answer):
+                print("warning: model did not return a typed Answer; "
+                      "showing raw text", file=sys.stderr)
+                print("\n=== Answer (raw) ===")
+                print(result.text)
+                return 0
+            checks = verify_citations(
+                answer, model=args.model, config_path=config_path, store=store,
+                max_checks=args.verify,
+            )
+            for cit, check in zip(answer.citations, checks):
+                cit.verified = bool(check.quote_found)
+            if checks:
+                print("\n--- Citation verification ---")
+                for check in checks:
+                    status = "OK" if check.quote_found else "NOT FOUND"
+                    print(f"[{status}] {check.url} — {check.note}")
+            _print_answer(answer)
+            print(f"\n[session] {result.session_id}")
+    finally:
+        try:
+            agent.close()
+        except Exception:
+            pass
+    return 0
+
+
+def cmd_version(_args: argparse.Namespace) -> int:
+    import importlib.metadata
+
+    try:
+        installed = importlib.metadata.version("openminion")
+    except importlib.metadata.PackageNotFoundError:
+        installed = "not installed"
+    store = DocsStore()
+    mentioned = store.versions_mentioned()
+    print(f"openminion installed: {installed}")
+    print(f"versions named in docs snapshot: {', '.join(mentioned) or '(none)'}")
+    if mentioned and installed not in mentioned:
+        print(f"NOTE: docs name other versions {mentioned} — possible docs drift")
+    print(f"snapshot pages: {len(store._load())}")
+    return 0
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    from openminion import ProviderError, TurnTimeoutError
+    from minionhelp import probes
+
+    store = DocsStore()
+    try:
+        key_source = auth.ensure_provider_key(args.provider)
+    except RuntimeError as exc:
+        print(f"error: cannot obtain a {args.provider} key: {exc}", file=sys.stderr)
+        return 2
+    config_path = ensure_config(args.provider)
+    print(f"[probe] provider={args.provider} model={args.model} key={key_source}",
+          file=sys.stderr)
+    agent = build_agent(
+        provider=args.provider, model=args.model, user="probe",
+        config_path=config_path, store=store, with_checker=False,
+    )
+    results = []
+    try:
+        with agent:
+            for fn in (probes.probe_773_telemetry, probes.probe_804_long_message,
+                       probes.probe_852_approval_exception):
+                try:
+                    results.append(fn(agent))
+                except Exception as exc:  # noqa: BLE001 - probe must not die
+                    results.append({"id": "?", "title": fn.__name__,
+                                    "reproduced": None,
+                                    "evidence": f"probe error: {exc}"})
+            try:
+                results.append(probes.probe_853_typed_output(
+                    model=args.model, config_path=config_path))
+            except Exception as exc:  # noqa: BLE001
+                results.append({"id": "#853", "title": "output_type schema not shown",
+                                "reproduced": None,
+                                "evidence": f"probe error: {exc}"})
+            try:
+                results.append(probes.probe_774_handoff_timeout(
+                    model=args.model, config_path=config_path))
+            except Exception as exc:  # noqa: BLE001
+                results.append({"id": "#774", "title": "Handoff leg cannot be bounded",
+                                "reproduced": None,
+                                "evidence": f"probe error: {exc}"})
+    finally:
+        try:
+            agent.close()
+        except Exception:
+            pass
+    print(json.dumps({"probes": results}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_draft_issue(args: argparse.Namespace) -> int:
+    try:
+        key_source = auth.ensure_provider_key(args.provider)
+    except RuntimeError as exc:
+        print(f"error: cannot obtain a {args.provider} key: {exc}", file=sys.stderr)
+        return 2
+    config_path = ensure_config(args.provider)
+    print(f"[draft-issue] provider={args.provider} model={args.model} "
+          f"key={key_source} (APIRuntime path)", file=sys.stderr)
+    raw = draft_issue_via_runtime(
+        title=args.title, context=args.context, model=args.model,
+        config_path=config_path, approval_callback=_approval_prompt,
+    )
+    print("\n=== Draft issue (APIRuntime, NOT filed) ===")
+    print(raw.get("body") or "")
+    print(f"\n[run] state={raw.get('run_state')} run_id={raw.get('run_id')}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="minionhelp", description=__doc__)
+    parser.add_argument("--provider", default="groq",
+                        choices=["groq", "openrouter"],
+                        help="model provider (default: groq)")
+    parser.add_argument("--model", default=None,
+                        help="model id (default: provider default)")
+    parser.add_argument("--user", default="default",
+                        help="user id; one durable session per user")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
+                        help="per-turn timeout in seconds (default: 300)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p_ask = sub.add_parser("ask", help="ask one question")
+    p_ask.add_argument("question")
+    p_ask.add_argument("--verify", type=int, default=3,
+                       help="how many citations to verify after the turn (default: 3)")
+    p_ask.set_defaults(func=cmd_ask)
+    p_ver = sub.add_parser("version", help="show versions + snapshot info")
+    p_ver.set_defaults(func=cmd_version)
+    p_probe = sub.add_parser("probe", help="re-run the known-issue probes")
+    p_probe.set_defaults(func=cmd_probe)
+    p_draft = sub.add_parser("draft-issue", help="draft an issue via APIRuntime")
+    p_draft.add_argument("--title", required=True)
+    p_draft.add_argument("--context", required=True)
+    p_draft.set_defaults(func=cmd_draft_issue)
+    args = parser.parse_args(argv)
+    if args.model is None:
+        args.model = auth.default_model(args.provider)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
