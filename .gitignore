@@ -6,3 +6,5 @@ __pycache__/
 .openminion/
 *.log
 .pytest_cache/
+video/clips/
+video/node_modules
