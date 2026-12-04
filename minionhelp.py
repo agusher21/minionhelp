@@ -49,6 +49,13 @@ DEFAULT_TIMEOUT = 300.0
 HANDOFF_DELEGATE_TOOLS = {"citation_checker"}
 
 
+# Attempts for one `ask`: the base user session plus up to two retries in
+# fresh sessions (see WHAT_WE_LEARNED #7 — the brain's canned clarify is
+# nondeterministic and can strike twice in a row).
+def ask_attempt_users(user: str) -> tuple[str, ...]:
+    return (user, f"{user}-r1", f"{user}-r2")
+
+
 def _approval_prompt(tool_name: str, args: dict, approval_id: str) -> bool:
     """Operator gate for a tool the action policy flagged.
 
@@ -115,13 +122,15 @@ def cmd_ask(args: argparse.Namespace) -> int:
     print(f"[minionhelp] provider={args.provider} model={args.model} "
           f"key={key_source} session=minionhelp-{args.user}", file=sys.stderr)
 
-    # One automatic retry, in a fresh session, when the brain replaces the
-    # answer with its canned task-context clarify (WHAT_WE_LEARNED #7).
-    # That failure is nondeterministic — a fresh session sometimes lands.
+    # Up to two automatic retries, each in a fresh session, when the brain
+    # replaces the answer with its canned task-context clarify
+    # (WHAT_WE_LEARNED #7). That failure is nondeterministic — a fresh
+    # session sometimes lands, and on 4 Dec qwen needed the second retry
+    # (two canned clarifies in a row) before a real answer came back.
     answer: Answer | None = None
     result = None
     fallback_used = False
-    for attempt, user in enumerate((args.user, f"{args.user}-r1")):
+    for attempt, user in enumerate(ask_attempt_users(args.user)):
         clear_call_log()
         agent = build_agent(
             provider=args.provider, model=args.model, user=user,
@@ -146,10 +155,11 @@ def cmd_ask(args: argparse.Namespace) -> int:
                 except AgentOutputValidationError as exc:
                     sys.stderr.write("\n")
                     raw = exc.raw_text or ""
-                    if is_canned_clarify(raw) and attempt == 0:
-                        print("[retry] brain replaced the answer with its "
-                              "canned task-context clarify — retrying once "
-                              "in a fresh session.", file=sys.stderr)
+                    if is_canned_clarify(raw) and attempt < 2:
+                        print(f"[retry] brain replaced the answer with its "
+                              "canned task-context clarify — retrying in a "
+                              f"fresh session (attempt {attempt + 2} of 3).",
+                              file=sys.stderr)
                         continue
                     fallback = answer_from_markdown(raw, CALL_LOG)
                     if fallback is None:

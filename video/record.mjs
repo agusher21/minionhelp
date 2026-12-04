@@ -20,11 +20,15 @@ fs.mkdirSync(outdir, { recursive: true });
 const browser = await chromium.launch({
   headless: true,
   channel: "chromium", // full build is cached; the 1255 headless shell is not
-  args: ["--no-sandbox"],
+  // Lightweight flags: the VM runs many tasks at once and free RAM is
+  // often <200 MB; a full 1280x720 SwiftShader renderer gets OOM-killed.
+  // Record at 960x540 and upscale to 1280x720 in the edit (still real
+  // motion; the terminal text stays readable).
+  args: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
 });
 const context = await browser.newContext({
-  viewport: { width: 1280, height: 720 },
-  recordVideo: { dir: outdir, size: { width: 1280, height: 720 } },
+  viewport: { width: 960, height: 540 },
+  recordVideo: { dir: outdir, size: { width: 960, height: 540 } },
 });
 const page = await context.newPage();
 await page.goto(

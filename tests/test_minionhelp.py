@@ -333,3 +333,9 @@ def test_approval_prompts_and_denies_on_no(monkeypatch):
     cli = _load_cli()
     monkeypatch.setattr("builtins.input", lambda _: "no")
     assert cli._approval_prompt("draft_issue", {"title": "x"}, "id-3") is False
+
+
+def test_ask_attempt_users_gives_two_retries():
+    cli = _load_cli()
+    assert cli.ask_attempt_users("demo-q1") == (
+        "demo-q1", "demo-q1-r1", "demo-q1-r2")

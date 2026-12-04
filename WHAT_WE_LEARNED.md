@@ -199,6 +199,19 @@ which kept working. Lesson for builders: budget tokens per TURN, not
 per call — and keep a second provider wired, because the first one will
 run dry mid-demo.
 
+**TPM is a rolling window, and dense turns trip it (live, 4 Dec,
+~10:10 WIB).** After the benchmarks, probes, and back-to-back video
+takes, both `qwen/qwen3.8-27b` and `openai/gpt-oss-20b` started failing
+turns with Groq HTTP 413 ("Request too large ... on tokens per
+minute") — the same models had completed full turns minutes earlier,
+and the 20b turn died ~5 minutes into the request. The failure is the
+provider's per-minute token budget, not the model or the SDK: turns
+that run back-to-back (a retry immediately after a canned clarify, or a
+verification turn right after a long main turn) spend their budget in a
+tight window. Space turns out by minutes, or the run dies mid-turn
+with no partial answer. This is why the demo video takes are recorded
+one at a time with a pause between them.
+
 ### 11. The APIRuntime draft path cannot run on the free tier at all
 
 **Repro (live, 4 Dec):** `minionhelp.py draft-issue` (APIRuntime path)
