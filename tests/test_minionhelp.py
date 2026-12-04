@@ -237,6 +237,36 @@ def test_ensure_config_patches_provider_and_model(tmp_path, monkeypatch):
     )
 
 
+def test_ensure_config_sandbase_patches_custom_endpoint(tmp_path, monkeypatch):
+    # Switching to sandbase must point the config at the custom
+    # OpenAI-compatible endpoint (adapter "openai", SandBase base URL),
+    # not at a provider id the SDK does not know.
+    monkeypatch.delenv("OPENMINION_HOME", raising=False)
+    config_path = ensure_config("groq", project_root=tmp_path)
+    config_path = ensure_config(
+        "sandbase", "deepseek/deepseek-v4.1-flash:free",
+        project_root=tmp_path,
+    )
+    data = json.loads(config_path.read_text())
+    assert data["agents"]["openminion"]["provider"] == "openai"
+    prov = data["providers"]["openai"]
+    assert prov["base_url"] == "https://api.sandbase.ai/v1"
+    assert prov["api_key_env"] == "OPENAI_COMPATIBLE_API_KEY"
+    assert prov["model"] == "deepseek/deepseek-v4.1-flash:free"
+    assert prov["api_key"] == "", "config must hold no key value"
+    conn = data["agents"]["openminion"]["model_connections"][
+        "custom-openai-compatible"]
+    assert conn["default"] is True
+    assert conn["provider"] == "openai"
+    assert conn["models"] == ["deepseek/deepseek-v4.1-flash:free"]
+    assert conn["provider_config_overrides"]["base_url"] == (
+        "https://api.sandbase.ai/v1")
+    # Switching back to groq restores the native provider.
+    config_path = ensure_config("groq", project_root=tmp_path)
+    data = json.loads(config_path.read_text())
+    assert data["agents"]["openminion"]["provider"] == "groq"
+
+
 # --- markdown fallback -----------------------------------------------------
 
 def test_is_canned_clarify():

@@ -234,19 +234,47 @@ when the high-level agent is too slow or too opinionated — and it is
 the path that most needs a small, cheap model. If it only runs on
 paid-tier models, that should be stated in the APIRuntime docs.
 
+### 12. A third provider saves the day: SandBase via the custom OpenAI-compatible preset
+
+**Repro (live, 4 Dec, ~11:00 WIB):** by late morning every free
+provider was exhausted or blocked — Groq 120b and qwen hit their daily
+token budgets (TPD 20k), gpt-oss-20b 413s on per-minute tokens and
+400s with "Tool choice is none, but model called a tool",
+OpenRouter's free daily requests (50/day) ran out, and Inferway's
+free text use returned HTTP 403 `account_benefits_restricted` ("Free
+text use is temporarily restricted"). SandBase
+(`deepseek/deepseek-v4.1-flash:free`, OpenAI-compatible at
+`https://api.sandbase.ai/v1`) still answered: a direct tool-call probe
+returned `finish=tool_calls` with the correct function and arguments
+in 3.0s, and a full `ask` turn completed exit 0 in ~4 min with a
+correct cited answer. Wiring it took the SDK's
+`custom-openai-compatible` preset (`openminion setup --provider
+custom-openai-compatible --base-url ... --model ... --no-chat`): the
+agent's provider becomes the `openai` runtime adapter and the model
+connection is keyed by the preset id, with the key env
+`OPENAI_COMPATIBLE_API_KEY`. Note the preset's credential env is
+shared — a second custom endpoint would collide on it. The CLI now
+supports `--provider sandbase` alongside groq and openrouter.
+
+**Feedback:** the preset system is the right escape hatch, but
+`openminion config init --provider` does not accept custom presets
+and has no `--base-url` flag — a builder has to discover `setup`
+separately. `config init` should accept the preset id and a base URL.
+
 ## Model benchmark (docs question, same question, `--verify 1`)
 
 | Model (provider) | Result | Wall time |
 | --- | --- | --- |
 | `openai/gpt-oss-120b` (Groq) | simple turn OK (68s, typed JSON valid). Docs turn: attempt 1 canned clarify → auto-retry → markdown answer → fallback rebuilt with genuine citations, exit 0. Answer hallucinated config details (see #9). | ~68s simple; ~9 min docs (retry + verify) |
 | `qwen/qwen3.8-27b` (Groq) | docs turn reached the approval gate, then failed when the gate was denied on EOF (fixed since: Handoff delegates auto-approve). Second run: canned clarify. | ~4m30s |
-| `openai/gpt-oss-20b` (Groq) | docs turn **timed out at 300s** (brain clock, since raised) | 300s+ |
+| `openai/gpt-oss-20b` (Groq) | docs turn **timed out at 300s** (brain clock, since raised); later 413s on per-minute tokens and 400s ("Tool choice is none, but model called a tool") — not viable for brain turns | 300s+ |
 | `nvidia/nemotron-3-ultra-550b-a55b:free` (OpenRouter) | good markdown answer, **not JSON** — validation failed, twice | ~4 min |
+| `deepseek/deepseek-v4.1-flash:free` (SandBase) | simple turn OK, exit 0, correct answer + 3 genuine citations, markdown fallback (not JSON). Handoff delegate auto-approved correctly. | ~4m15s |
 
 Turns are slow because the brain makes several LLM calls per turn
 (entry, freshness, plan, act, judge, reflect) plus tool calls. Demo
-model: `openai/gpt-oss-120b` (the only one that produced a usable cited
-answer on a docs question, via the retry + markdown fallback).
+model: `deepseek/deepseek-v4.1-flash:free` on SandBase (wired 4 Dec
+after Groq's daily budgets ran out; see #12).
 
 ## Known-issue repro results (0.1.25)
 

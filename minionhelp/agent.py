@@ -160,6 +160,53 @@ def answer_from_markdown(text: str, call_log: list[dict]) -> Answer | None:
 # Config: the project-local agents.json the SDK requires
 # ---------------------------------------------------------------------------
 
+def _patch_custom_endpoint(cfg: dict, provider: str, model: str) -> None:
+    """Point a config at a custom OpenAI-compatible endpoint (SandBase).
+
+    The SDK's preset is ``custom-openai-compatible``: the runtime adapter
+    is ``openai``, the key env is ``OPENAI_COMPATIBLE_API_KEY``, and the
+    model connection is keyed by the preset id. The shape below is copied
+    from a config the SDK's own ``openminion setup`` wrote (verified live
+    2026-12-04). The agent's ``provider`` becomes the adapter id — the
+    MinionHelp provider name (``sandbase``) is not an SDK provider id.
+    """
+    adapter, base_url, connection_id = auth.CUSTOM_ENDPOINTS[provider]
+    _vault, env_var, _default = auth.PROVIDERS[provider]
+    identity = {
+        "model_family": model.split("/")[0] if "/" in (model or "") else "",
+        "service_vendor": "unknown",
+        "transport_adapter": "openai_chat",
+        "wire_protocol_family": "openai_chat_completions",
+    }
+    prov = cfg.setdefault("providers", {}).setdefault(adapter, {})
+    prov["base_url"] = base_url
+    prov["api_key_env"] = env_var
+    if model:
+        prov["model"] = model
+    prov["provider_identity"] = identity
+    for agent_entry in cfg.get("agents", {}).values():
+        if not isinstance(agent_entry, dict):
+            continue
+        agent_entry["provider"] = adapter
+        conns = agent_entry.get("model_connections") or {}
+        agent_entry["model_connections"] = conns
+        for cid, conn in conns.items():
+            if isinstance(conn, dict):
+                conn["default"] = (cid == connection_id)
+        conns[connection_id] = {
+            "default": True,
+            "display_name": "Custom OpenAI-compatible endpoint",
+            "models": [model] if model else [],
+            "provider": adapter,
+            "provider_config_overrides": {
+                "api_key": "",
+                "api_key_env": env_var,
+                "base_url": base_url,
+                "provider_identity": dict(identity),
+            },
+        }
+
+
 def ensure_config(provider: str, model: str = "", timeout_seconds: int = 300,
                   project_root: Path | None = None) -> Path:
     """Ensure a project-local OpenMinion config exists; return its path.
@@ -200,9 +247,17 @@ def ensure_config(provider: str, model: str = "", timeout_seconds: int = 300,
                 "(.venv/bin/activate) or pip install openminion==0.1.25"
             )
         env = dict(os.environ, OPENMINION_HOME=str(home))
+        if provider in auth.CUSTOM_ENDPOINTS:
+            # A custom OpenAI-compatible endpoint is not a `config init`
+            # provider; it is created with `openminion setup` and its
+            # preset id + base URL (verified live 2026-12-04 for SandBase).
+            _adapter, base_url, _conn = auth.CUSTOM_ENDPOINTS[provider]
+            cmd = [cli, "setup", "--provider", _conn, "--base-url", base_url,
+                   "--model", model or auth.default_model(provider), "--no-chat"]
+        else:
+            cmd = [cli, "config", "init", "--provider", provider, "--force"]
         proc = subprocess.run(
-            [cli, "config", "init", "--provider", provider, "--force"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env,
+            cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env,
         )
         if proc.returncode != 0 or not config_path.exists():
             raise RuntimeError(
@@ -212,11 +267,14 @@ def ensure_config(provider: str, model: str = "", timeout_seconds: int = 300,
     # switching --provider actually switches the SDK's provider.
     try:
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
-        for agent_entry in cfg.get("agents", {}).values():
-            if isinstance(agent_entry, dict):
-                agent_entry["provider"] = provider
-        if model and isinstance(cfg.get("providers", {}).get(provider), dict):
-            cfg["providers"][provider]["model"] = model
+        if provider in auth.CUSTOM_ENDPOINTS:
+            _patch_custom_endpoint(cfg, provider, model)
+        else:
+            for agent_entry in cfg.get("agents", {}).values():
+                if isinstance(agent_entry, dict):
+                    agent_entry["provider"] = provider
+            if model and isinstance(cfg.get("providers", {}).get(provider), dict):
+                cfg["providers"][provider]["model"] = model
         # The brain has its own internal turn clock
         # (runtime.brain_turn_timeout_seconds, default 300) that kills a
         # turn before the CLI's --timeout is reached — the turn then ends

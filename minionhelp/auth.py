@@ -28,6 +28,19 @@ AUTHD_SOCKET = os.environ.get("JARVIS_AUTHD_SOCK", "/run/hatch/auth/authd.sock")
 PROVIDERS = {
     "groq": ("custom.groq", "GROQ_API_KEY", "openai/gpt-oss-120b"),
     "openrouter": ("custom.openrouter", "OPENROUTER_API_KEY", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+    # SandBase is an OpenAI-compatible endpoint, so the SDK sees it through
+    # its "openai" runtime adapter with a custom base URL (preset
+    # "custom-openai-compatible"). The credential env is the preset's
+    # OPENAI_COMPATIBLE_API_KEY, not a SandBase-specific variable — so a
+    # second custom endpoint would need its own env var handling.
+    "sandbase": ("custom.sandbase", "OPENAI_COMPATIBLE_API_KEY", "deepseek/deepseek-v4.1-flash:free"),
+}
+
+# MinionHelp provider -> (SDK runtime adapter, custom base URL, connection id).
+# Only custom OpenAI-compatible endpoints need an entry here; groq and
+# openrouter are native SDK presets and use their own provider id.
+CUSTOM_ENDPOINTS = {
+    "sandbase": ("openai", "https://api.sandbase.ai/v1", "custom-openai-compatible"),
 }
 
 

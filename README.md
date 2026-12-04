@@ -40,13 +40,16 @@ The issue-draft flow is also available one layer down via
 
 Default is Groq `openai/gpt-oss-120b`. OpenRouter
 `nvidia/nemotron-3-ultra-550b-a55b:free` is the fallback
-(`--provider openrouter`). Both are free tiers with daily caps, and the
-brain makes several LLM calls per turn — on 4 Dec the Groq 120b daily
-token budget ran out mid-verification and the OpenRouter free-model
-daily request budget ran out too, so the remaining checks ran on Groq
-`qwen/qwen3.8-27b` (slower, still works). Keep a second provider wired:
-the first one will run dry mid-demo. See
-[What We Learned](WHAT_WE_LEARNED.md) #10.
+(`--provider openrouter`), and SandBase
+`deepseek/deepseek-v4.1-flash:free` is the third provider
+(`--provider sandbase`, wired via the SDK's `custom-openai-compatible`
+preset). All three are free tiers with daily caps, and the brain makes
+several LLM calls per turn — on 4 Dec the Groq 120b daily token budget
+ran out mid-verification, the OpenRouter free-model daily request
+budget ran out too, then qwen hit its daily budget and 20b 413'd on
+per-minute tokens, so the remaining checks and the demo video ran on
+SandBase. Keep a second (and third) provider wired: the first one will
+run dry mid-demo. See [What We Learned](WHAT_WE_LEARNED.md) #10 and #12.
 
 The config the SDK reads (`.openminion/agents.json`) is patched on
 every run: the provider comes from the config's default agent entry, not

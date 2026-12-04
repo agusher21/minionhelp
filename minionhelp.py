@@ -328,7 +328,7 @@ def cmd_draft_issue(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="minionhelp", description=__doc__)
     parser.add_argument("--provider", default="groq",
-                        choices=["groq", "openrouter"],
+                        choices=["groq", "openrouter", "sandbase"],
                         help="model provider (default: groq)")
     parser.add_argument("--model", default=None,
                         help="model id (default: provider default)")
