@@ -238,9 +238,16 @@ answer on a docs question, via the retry + markdown fallback).
 ## Known-issue repro results (0.1.25)
 
 Probes live in `minionhelp/probes.py`; run with
-`python minionhelp.py probe`. Results from the live run on 2026-12-04:
+`python minionhelp.py probe`. Live run on 2026-12-04, Groq
+`qwen/qwen3.8-27b` (the only tool-capable model with quota left that day):
 
-*(filled in after the live probe run — see below)*
+| Issue | Verdict | Evidence |
+| --- | --- | --- |
+| #773 telemetry reports 0 tokens | **NOT reproduced** | `What is 2+2?` → valid typed JSON `{"answer":"4",...}`; metadata reports input_tokens=8581, output_tokens=252, llm_calls=3, duration 17.7s. Real usage is reported. |
+| #804 >12k-char message returns canned response | **Undecided** (provider limit) | The 26,454-char message + brain context hit Groq HTTP 413 "Request too large for model qwen/qwen3.8-27b" before any model decision. The SDK's canned response was never reached, so the issue could not be tested on this model. |
+| #852 approval_callback exceptions swallowed | **Undecided** (turn failed first) | The probe's agent has `output_type=Answer`; the turn returned the canned task-context clarify, which failed validation — and that `AgentOutputValidationError` propagated loudly to the caller (the probe caught it as an exception). So validation errors are NOT swallowed. Whether an approval-callback exception is swallowed could not be determined: the brain failed at task-context entry before the approval could fire. |
+| #853 output_type schema not shown to model | **Reproduced in practice** (isolated probe 413'd) | The isolated probe hit the same Groq 413. But the ask runs demonstrate the symptom repeatedly: on long docs turns every model tested returned markdown instead of the Answer JSON (Nemotron twice, 120b twice, qwen once), while the same models return valid typed JSON on short questions (#773 above). The schema is not shown to the model; compliance is model- and length-dependent. |
+| #774 Handoff cannot bound/approve the delegated run | **Observed** (API gap confirmed) | The delegated turn completed, but the reply was a policy confirmation ("Policy confirmation required. slow_peer. Risk: write. Side effects: local. Reversibility: unknown. Reason: UNKNOWN_REVERSIBILITY. Choices: allow_once, ..."). The Handoff API exposes no `timeout_seconds` or `approval_callback` parameter — the bound can only be set on the outer run, and the delegation itself can pause for a policy decision the operator must answer. |
 
 ## What worked well (worth keeping)
 

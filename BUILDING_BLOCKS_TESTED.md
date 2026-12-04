@@ -12,11 +12,11 @@ Full repro details: `minionhelp/probes.py` and `python minionhelp.py probe`.
 | `openminion --version` → `0.1.25` | ✅ works | |
 | `openminion config init --provider groq` | ✅ works | Writes the full default config; needs no key at init time (key comes from env at run time). |
 | `Agent` + `@tool` (READ_ONLY, idempotent) | ✅ works | Lookup tools run without confirmation, as documented. |
-| `Agent(output_type=Answer)` typed output | ✅ works (see probe #853) | Typed `Answer` returned and validated; see probes for the schema-visibility question. |
+| `Agent(output_type=Answer)` typed output | ⚠️ works on short turns, fails on long ones | Valid typed JSON on short questions (probe #773: `{"answer":"4",...}`). On long docs turns every model tested returned markdown instead of JSON — the schema is not shown to the model (#853, reproduced in practice). The CLI falls back deterministically (see README). |
 | `forced_tools` | ⚠️ works, model-dependent | With `llama-3.3-70b-versatile` unavailable the run failed at the provider; with `openai/gpt-oss-120b` the forced tool was exercised in the smoke test. One early run returned an unrelated refusal-like text with forced_tools on — not reproduced in the later clean run; see WHAT_WE_LEARNED. |
 | `session_id` continuity | ✅ works | Same session id across turns; a second user id isolates history (quickstart §4 behaviour confirmed in smoke runs). |
 | `run_stream` + `on_delta` | ✅ works | Progress events stream to the callback while the model works. |
-| `Handoff` to a peer agent | ✅ works (see probe #774) | Delegation runs; the Handoff API exposes no per-leg timeout/approval control — bounds apply only to the outer run. |
+| `Handoff` to a peer agent | ⚠️ works, with a policy gate | Delegation runs; the delegated turn completed but returned a policy confirmation ("Policy confirmation required... Risk: write... Reason: UNKNOWN_REVERSIBILITY") the operator must answer. The Handoff API exposes no per-leg timeout/approval control — bounds apply only to the outer run (probe #774). |
 | `thread_id` resume (approval path) | ✅ works | A run paused for approval resumes with `run(decision, thread_id=...)` per quickstart §5. Note: `thread_id` is also present on completed runs, so the CLI detects "pending" via `run_state`, not via `thread_id` alone. |
 | `approval_callback(tool_name, args, approval_id) -> bool` | ✅ works | Fires synchronously; returning False denies the tool. |
 | `TurnTimeoutError` / `ProviderError` | ✅ works | Surfaced with code + message; the CLI prints them and exits non-zero. |
@@ -46,5 +46,16 @@ Full repro details: `minionhelp/probes.py` and `python minionhelp.py probe`.
 
 ## Known-issue repro probes (0.1.25)
 
-Run with `python minionhelp.py probe`. Results are written up in
-WHAT_WE_LEARNED.md after the live probe run.
+Run with `python minionhelp.py probe`. Live run 2026-12-04 on Groq
+`qwen/qwen3.8-27b` (full results in WHAT_WE_LEARNED.md):
+
+- **#773 telemetry 0 tokens — NOT reproduced.** Real tokens reported
+  (input 8581, output 252, 3 LLM calls).
+- **#804 >12k-char canned response — undecided.** Groq 413 before any
+  model decision (provider limit, not the SDK).
+- **#852 approval exceptions swallowed — undecided.** The turn failed at
+  task-context entry first; the validation error itself propagated loudly.
+- **#853 schema not shown — reproduced in practice.** Markdown instead of
+  JSON on long turns across all models; valid JSON on short ones.
+- **#774 Handoff bound/approve — observed.** Delegation works but pauses
+  for a policy confirmation; no per-leg timeout/approval in the API.
