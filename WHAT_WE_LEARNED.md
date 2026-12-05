@@ -153,6 +153,28 @@ provide. The brain should either fill `task_update` itself from the
 user input (it already has the verbatim text) or surface the real
 cause instead of a clarify question.
 
+**CORRECTION 5 Dec (session-DB forensics, demo Q1 takes):** #7's "models
+never emit it" is wrong in the important direction. Re-reading
+`resolve_entry_task_update` (`task_context.py:160`): on a FRESH session
+with no active task, a response with NO `task_update` at all does NOT
+raise — it auto-creates a verbatim task (revision 1). The canned
+clarify fires only when a patch IS present but fails strict validation
+(`TaskContextUpdate`, `extra="forbid"`, `strict=True`). Verified offline
+against the real SDK (tests in `tests/test_minionhelp.py`, 5 Dec):
+no-patch PASS; exact step-0 shape PASS; operation `update` on a fresh
+session, `expected_revision` 1, paraphrased `user_quote`, missing
+objective, any extra field, string `"0"` revision, `cancel` + tool call
+— all FAIL with `ValueError`/`ValidationError` → canned clarify.
+Session evidence: take 4 attempt 1 (`minionhelp-demo-q1d`, 120b) died at
+entry in 39s with just 2 LLM calls (1,476 prompt tokens) and a
+`task_context.rejected: invalid_or_missing_update` event; its retry
+(`demo-q1d-r1`) passed entry and ran a full 12-call act loop (59,904
+prompt tokens) before Groq rate-limited it — same question, same model,
+nondeterministic patch. Consequence: step 0 was flipped 5 Dec to tell
+the model to OMIT `task_update` on the first turn of a fresh session
+(omission is the verified-safe path) and to use the exact shape only if
+a tool schema insists. See #14.
+
 ### 8. The brain has its own 300s turn clock, separate from the `run()` timeout
 
 **Repro:** a docs turn with `--timeout 600` still died at exactly 300s:
@@ -282,6 +304,117 @@ budget error instead of an answer — and the CLI surfaces it as the
 answer text via the markdown fallback, which is misleading. A future
 fix: detect the budget-error text in `answer_from_markdown` and fail
 the turn instead of presenting it as an answer.
+
+### 14. The canned clarify is a MALFORMED patch, not a missing one — and omission is safe
+
+**Forensics (5 Dec, no live LLM — Groq budgets exhausted):** the 5 Dec
+Q1 takes were dissected in the session DB instead of re-run. Two
+failure shapes in one question (Q1, 120b, take 4):
+(a) `minionhelp-demo-q1d` — entry died in 39s, 2 LLM calls, 1,476
+prompt tokens, event `brain.task_context.rejected:
+invalid_or_missing_update`, stored assistant turn = the canned clarify.
+Working-state snapshots prove it was a fresh session
+(`resolved_task_context: null`, `task_context_needs_update: false` at
+turn start) and the entry path was `act` with tool call `search_docs`.
+(b) `minionhelp-demo-q1d-r1` — same question passed entry and ran a
+full adaptive act loop: 12 LLM calls, 12 iterations, repeated
+`search_docs`/`fetch_doc` (one fetch failed `IncompleteRead(0 bytes
+read)`), 59,904 prompt tokens, then died on Groq rate limit
+(`llm_error` / "Turn failed"). One bad Q1 can burn ~62k tokens —
+3x the 20k Groq daily budget — inside a single attempt, so the
+3-attempt CLI retry cannot protect the budget once a spin starts.
+
+**Mechanism (SDK source, verified by unit test, not by live run):**
+`resolve_entry_task_update` auto-creates a verbatim task when the
+entry response carries NO patch on a fresh session — omission is safe.
+It raises only when a patch is present and fails `TaskContextUpdate`
+validation (`extra="forbid"`, `strict=True`): `operation` must be
+`start` (not `update`) on a fresh session, `expected_revision` must be
+the integer `0`, `user_quote` must be a verbatim substring of the user
+input, `objective` is required for a new task, no extra fields, no
+string `"0"`. 8 shapes tested offline against the real 0.1.25 code
+(`tests/test_minionhelp.py`): 2 pass (no-patch, exact step-0 shape),
+7 fail. The old step-0 instruction ("include task_update on your
+first tool call") pushed the model to roll those dice every turn.
+
+**Fix applied 5 Dec (prompt-only, untested live — first live test is
+the 6 Dec 07:30 retry):** step 0 in `minionhelp/agent.py` now tells
+the model to OMIT `task_update` on the first turn of a fresh session
+and gives the exact valid shape only as a fallback if a tool schema
+insists, with the failure modes named. Regression tests pin the
+contract (`tests/test_minionhelp.py`, 51/51 green 5 Dec).
+
+**Open (not fixed):** the act-loop spin — after a good entry the model
+can re-search 12 times without answering (here because `fetch_doc`
+kept failing). The SDK's own caps do not protect a Groq day:
+`max_total_llm_tokens` is hardcoded 100,000/turn,
+`agent_loop_max_steps` 100, `max_calls_per_run` 160 (in
+`.openminion-home/.openminion/agents.json`). A per-turn call/token
+cap low enough to stop a spin would also risk killing good turns
+(a good Q1 needs ~10k tokens and ~6-8 ticks), so no cap was changed
+blindly — the 6 Dec retry keeps the cron's stop-on-clarify rule and
+should be watched for a second spin before any cap is tuned.
+
+### 15. The Q1 token-budget death is a fetch-failure retry spin — and the fix moved the failure to the closure judge
+
+**Forensics (5 Dec, session-DB dissection of the 10:42 SandBase Q1 turn,
+`minionhelp-demo-q1d`, 16 LLM calls / 23 tool calls / 92,319 of the
+100,000-token turn budget):** every live `fetch_doc` failed with
+`IncompleteRead` (openminion.com closes the connection mid-body; one
+fetch read 68,634 bytes before the cut), so the model re-searched and
+re-fetched the same 3 URLs (providers/ ×2, configuration/ ×2, cortensor
+example ×3) instead of answering from the snapshot snippets it already
+had. Each retry appended to the turn history, so prompt tokens per call
+grew 2,050 → 7,420 and the total hit 92,319 — then the
+request-boundary guard (`task_request_output_limit`,
+`modules/brain/loop/context/task_budget.py`) refused the final answer
+call and its error text became the "answer" via the markdown fallback
+(confidence 0.50, citations unverified). The budget itself is
+`max_total_llm_tokens=100_000`, hardcoded as the default in
+`modules/brain/config.py` (`_default_budgets`) but overridable with the
+env var `OPENMINION_BRAIN_MAX_TOTAL_LLM_TOKENS`
+(`services/brain/constants.py` + `services/brain/metadata.py`).
+
+**Fix applied 5 Dec (code + tests, 62/62 green):**
+(a) `fetch_doc_live` uses the partial body on `IncompleteRead` when it
+decodes to real text (≥500 chars), and the `fetch_doc` tool falls back
+to the local snapshot text for that URL (marked as snapshot, truncated
+to 4000 chars) when the live fetch still fails — the model gets real
+page text on the first fetch instead of a failure string.
+(b) The CLI defaults `OPENMINION_BRAIN_MAX_TOTAL_LLM_TOKENS` to
+200,000 (`minionhelp.py: apply_brain_budget_default`, setdefault so an
+operator override wins).
+(c) `answer_from_markdown` now rejects the budget-error text and the
+closure notice as answers (previously both were presented with
+confidence 0.5), and the CLI retries a closure-gate failure in a fresh
+session, mirroring the canned-clarify retry.
+
+**Live verification (SandBase, funded key, 2 attempts — the budget death
+is fixed, the turn now dies later):** attempt 1 (`demo-q1fix`, 11 LLM
+calls, 9 tool calls, 67,713 tokens, no guard trip; citations carry real
+snapshot text) ended at the closure gate — the judge's structured-output
+call (`ClosureJudgment` JSON) came back unstructured, the brain
+fail-closed with "[act] closure judgment unavailable", and the act
+loop's final text was discarded. Attempt 2 (`demo-q1fix2`, 15 calls /
+99,752 tokens) failed the closure gate the same way; the new CLI retry
+fired correctly (attempt 2 of 3, fresh session `demo-q1fix2-r1`), but
+that turn SPUN — 34 tool calls, mostly brand-new search queries, 20 LLM
+calls, 183,649 tokens — and re-hit the budget guard at the 200k cap.
+The CLI then failed cleanly (exit 1, error printed, no fake answer).
+
+**Open (not fixed — the next fix):** the act-loop exploration spin.
+The snapshot fallback stops the *same-URL* re-fetch loop, but nothing
+stops the model issuing new searches forever (17 distinct queries in
+the r1 turn). The next change should bound exploration from the
+MinionHelp side — e.g. after ~8 docs-tool calls, `search_docs` /
+`fetch_doc` return a "you have enough material, answer now" nudge, or
+refuse further searches once 3+ pages are fetched. Also open: the
+closure judge failed 2/2 on DeepSeek V4.1 Flash for this question, while
+Groq `openai/gpt-oss-120b` completed Q1 turns on 4 Dec — the judge's
+structured-output call is model-dependent too (same #6 shape, new
+phase), so the video retry may want Groq 120b once its quota resets.
+Until the spin cap lands, the 6 Dec 07:30 video retry can still burn a
+whole turn on one question.
 
 ## Model benchmark (docs question, same question, `--verify 1`)
 

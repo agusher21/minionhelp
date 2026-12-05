@@ -10,6 +10,7 @@ default UA is blocked by some hosts) and returns plain text.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 from pathlib import Path
@@ -90,6 +91,20 @@ class DocsStore:
                 return page["text"]
         raise KeyError(f"unknown snapshot page {page_id!r}")
 
+    def page_text_by_url(self, url: str) -> str | None:
+        """Full snapshot text for a URL, or None when it is not snapshotted.
+
+        Trailing slashes are normalised: the model fetches
+        ``.../cortensor`` and ``.../cortensor/`` interchangeably.
+        Used by ``fetch_doc`` as the fallback when the live fetch fails
+        (see WHAT_WE_LEARNED #15).
+        """
+        want = (url or "").rstrip("/")
+        for page in self._load():
+            if (page.get("url") or "").rstrip("/") == want:
+                return page["text"]
+        return None
+
     def versions_mentioned(self) -> list[str]:
         """All distinct OpenMinion versions named anywhere in the snapshot."""
         found: set[str] = set()
@@ -116,13 +131,23 @@ def fetch_doc_live(url: str, timeout: float = 30.0) -> str:
     """Fetch a docs URL live and return plain text (max ~4000 chars).
 
     Only http(s) URLs are fetched. Raises ValueError for other schemes and
-    propagates network errors to the caller.
+    propagates network errors to the caller — except for a truncated body:
+    openminion.com closes the connection mid-body on large pages
+    (``IncompleteRead`` with most of the page already read), and the
+    partial bytes are the page, so they are used when they decode to
+    real text (see WHAT_WE_LEARNED #15).
     """
     if not url.startswith(("http://", "https://")):
         raise ValueError(f"refusing to fetch non-http URL: {url!r}")
     req = Request(url, headers={"User-Agent": UA})
-    with build_opener(ProxyHandler()).open(req, timeout=timeout) as resp:
-        html = resp.read().decode("utf-8", "replace")
+    try:
+        with build_opener(ProxyHandler()).open(req, timeout=timeout) as resp:
+            html = resp.read().decode("utf-8", "replace")
+    except http.client.IncompleteRead as exc:
+        partial = (exc.partial or b"").decode("utf-8", "replace")
+        if len(partial.strip()) < 500:
+            raise
+        html = partial
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(html, "html.parser")

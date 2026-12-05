@@ -76,6 +76,41 @@ CANNED_CLARIFY = (
     "Please restate the current task and its required conditions."
 )
 
+# Brain stop notices: text the runtime substitutes for an answer when the
+# turn itself failed. None of these is an answer to the user's question.
+CLOSURE_UNVERIFIED = "closure judgment unavailable"
+
+
+def is_closure_unverified(text: str) -> bool:
+    """True when the brain fail-closed at the closure gate.
+
+    The act loop produced final text, but the closure judge's LLM call
+    did not return structured output, so the brain discarded the answer
+    and substituted this notice (WHAT_WE_LEARNED #15). Like the canned
+    clarify, it is nondeterministic — a fresh session may land — so the
+    CLI retries it instead of presenting it as an answer.
+    """
+    return CLOSURE_UNVERIFIED in (text or "")
+
+
+def is_brain_stop_notice(text: str) -> bool:
+    """True when the text is a runtime stop notice, not an answer.
+
+    Covers every shape ``answer_from_markdown`` rejects: the canned
+    clarify, turn time/step limits, the token-budget error, and the
+    closure-gate failure. Used by the CLI to fail the turn (exit 1)
+    instead of printing the notice as if it were an answer.
+    """
+    body = strip_agent_prefix(text)
+    return (
+        is_canned_clarify(body)
+        or body.startswith("Stopped:")
+        or "turn time limit reached" in body
+        or "turn step limit reached" in body
+        or "exceed the remaining token budget" in body
+        or is_closure_unverified(body)
+    )
+
 
 def is_canned_clarify(text: str) -> bool:
     """True when the brain replaced the answer with its task-context clarify.
@@ -115,6 +150,17 @@ def answer_from_markdown(text: str, call_log: list[dict]) -> Answer | None:
     # reached (300s/300s)...") — there is nothing to fall back to.
     if body.startswith("Stopped:") or "turn time limit reached" in body \
             or "turn step limit reached" in body:
+        return None
+    # A brain budget error is not an answer either ("The task, messages
+    # and tool schemas exceed the remaining token budget...") — presenting
+    # it with confidence 0.5 misleads the caller into thinking the
+    # question was answered (WHAT_WE_LEARNED #13/#15). Fail the turn.
+    if "exceed the remaining token budget" in body:
+        return None
+    # Same for a closure-gate failure: the act loop wrote an answer, but
+    # the closure judge did not return structured output, so the brain
+    # substituted this notice and discarded the answer.
+    if is_closure_unverified(body):
         return None
     citations: list[Citation] = []
     seen: set[str] = set()
@@ -329,12 +375,24 @@ def make_tools(store: DocsStore, config_path: Path):
         """Fetch one docs page live and return its text (max ~4000 chars).
 
         Use for the exact wording of a page found by search_docs, or to
-        check whether a live page differs from the snapshot.
+        check whether a live page differs from the snapshot. When the
+        live fetch fails, the local snapshot text for that URL is
+        returned instead (marked as snapshot) — a failed fetch used to
+        make the model re-search and re-fetch the same pages until the
+        turn blew its token budget (WHAT_WE_LEARNED #15).
         """
         try:
             text = fetch_doc_live(url)
         except Exception as exc:  # noqa: BLE001 - surfaced to the model
-            text = f"fetch failed for {url}: {exc}"
+            snapshot = store.page_text_by_url(url)
+            if snapshot:
+                text = (
+                    snapshot[:4000]
+                    + "\n... [snapshot text — the live fetch failed, so this "
+                      "may be stale; prefer it over re-fetching]"
+                )
+            else:
+                text = f"fetch failed for {url}: {exc}"
         CALL_LOG.append({"tool": "fetch_doc", "url": url, "text": text[:400]})
         return text
 
@@ -423,15 +481,19 @@ Use [] for citations only when no page covers the question at all. A
 markdown answer is a failure — the caller can only read JSON.
 
 Workflow for every question:
-0. The brain tracks this task through a task_update argument on your tool
-   calls. On your FIRST tool call in this response, include task_update:
+0. Do NOT add a task_update argument to your tool calls on this first turn
+   of a fresh session — the brain creates the task from your question
+   automatically, and a malformed task_update makes it discard your whole
+   answer and ask the user to restate the task. (Verified failure modes:
+   operation "update" on a first turn, expected_revision anything but the
+   number 0, a paraphrased user_quote, a missing objective, or any extra
+   field all fail.) If a tool schema insists on task_update, include it on
+   exactly one tool call and use exactly this shape, nothing else:
    {"operation": "start", "expected_revision": 0, "user_quote": "<copy the
    user's question word for word, punctuation included>", "objective": "<one
-   short sentence: what the user wants>"}. Include task_update on exactly
-   one tool call per response. Without it the brain discards your answer
-   and asks the user to restate the task. (On a later turn in the same
+   short sentence: what the user wants>"}. On a later turn in the same
    session use operation "update" with the revision from the CURRENT TASK
-   message instead of "start".)
+   message instead of "start".
 1. Call search_docs FIRST with the question's key terms. Read the snippets.
 2. Call fetch_doc on the most relevant page for exact wording when the
    answer needs detail or when the snapshot may be stale.

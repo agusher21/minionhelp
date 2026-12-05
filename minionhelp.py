@@ -39,6 +39,23 @@ from minionhelp.draft import draft_issue_via_runtime  # noqa: E402
 
 DEFAULT_TIMEOUT = 300.0
 
+# The brain caps each turn at 100_000 LLM tokens by default
+# (openminion.services.brain.metadata reads the
+# OPENMINION_BRAIN_MAX_TOTAL_LLM_TOKENS env override). A docs turn on a
+# reasoning model burned 92,319 of those on Q1 alone (16 LLM calls, 23
+# tool calls) and died at the request-boundary guard (WHAT_WE_LEARNED
+# #15). 200,000 leaves headroom for reasoning traces; it is a ceiling,
+# not a target — the snapshot fallback in fetch_doc is what stops the
+# retry spin that burned the budget in the first place.
+BRAIN_MAX_TOTAL_LLM_TOKENS = "200000"
+
+
+def apply_brain_budget_default() -> None:
+    """Default the brain's per-turn token budget unless already set."""
+    os.environ.setdefault(
+        "OPENMINION_BRAIN_MAX_TOTAL_LLM_TOKENS", BRAIN_MAX_TOTAL_LLM_TOKENS
+    )
+
 
 # Tools that are Handoff delegations to a read-only peer agent. The brain
 # names the delegate tool after the Handoff itself ("citation_checker"),
@@ -108,6 +125,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
     from openminion import AgentOutputValidationError, ProviderError, TurnTimeoutError
     from minionhelp.agent import (
         Answer, answer_from_markdown, clear_call_log, CALL_LOG, is_canned_clarify,
+        is_brain_stop_notice, is_closure_unverified, strip_agent_prefix,
     )
 
     store = DocsStore()
@@ -124,9 +142,11 @@ def cmd_ask(args: argparse.Namespace) -> int:
 
     # Up to two automatic retries, each in a fresh session, when the brain
     # replaces the answer with its canned task-context clarify
-    # (WHAT_WE_LEARNED #7). That failure is nondeterministic — a fresh
-    # session sometimes lands, and on 4 Dec qwen needed the second retry
-    # (two canned clarifies in a row) before a real answer came back.
+    # (WHAT_WE_LEARNED #7) or fail-closes at the closure gate because the
+    # judge did not return structured output (WHAT_WE_LEARNED #15).
+    # Both failures are nondeterministic — a fresh session sometimes
+    # lands, and on 4 Dec qwen needed the second retry (two canned
+    # clarifies in a row) before a real answer came back.
     answer: Answer | None = None
     result = None
     fallback_used = False
@@ -159,6 +179,12 @@ def cmd_ask(args: argparse.Namespace) -> int:
                         print(f"[retry] brain replaced the answer with its "
                               "canned task-context clarify — retrying in a "
                               f"fresh session (attempt {attempt + 2} of 3).",
+                              file=sys.stderr)
+                        continue
+                    if is_closure_unverified(raw) and attempt < 2:
+                        print("[retry] closure judge did not return "
+                              "structured output — retrying in a fresh "
+                              f"session (attempt {attempt + 2} of 3).",
                               file=sys.stderr)
                         continue
                     fallback = answer_from_markdown(raw, CALL_LOG)
@@ -198,8 +224,20 @@ def cmd_ask(args: argparse.Namespace) -> int:
                 if isinstance(result.output, Answer):
                     answer = result.output
                 else:
-                    fallback = answer_from_markdown(result.text or "", CALL_LOG)
+                    raw_text = result.text or ""
+                    if is_closure_unverified(raw_text) and attempt < 2:
+                        print("[retry] closure judge did not return "
+                              "structured output — retrying in a fresh "
+                              f"session (attempt {attempt + 2} of 3).",
+                              file=sys.stderr)
+                        continue
+                    fallback = answer_from_markdown(raw_text, CALL_LOG)
                     if fallback is None:
+                        if is_brain_stop_notice(raw_text):
+                            print("error: turn failed: "
+                                  f"{strip_agent_prefix(raw_text)[:200]}",
+                                  file=sys.stderr)
+                            return 1
                         print("warning: model did not return a typed Answer; "
                               "showing raw text", file=sys.stderr)
                         print("\n=== Answer (raw) ===")
@@ -326,6 +364,7 @@ def cmd_draft_issue(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    apply_brain_budget_default()
     parser = argparse.ArgumentParser(prog="minionhelp", description=__doc__)
     parser.add_argument("--provider", default="groq",
                         choices=["groq", "openrouter", "sandbase"],

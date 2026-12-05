@@ -369,3 +369,269 @@ def test_ask_attempt_users_gives_two_retries():
     cli = _load_cli()
     assert cli.ask_attempt_users("demo-q1") == (
         "demo-q1", "demo-q1-r1", "demo-q1-r2")
+
+
+# --- task_update entry contract (WHAT_WE_LEARNED #8) -------------------------
+# The brain's canned clarify ("I could not safely update the task
+# conditions...") fires when the entry response carries a MALFORMED
+# task_update patch. On a fresh session omitting the patch is SAFE: the
+# brain auto-creates a verbatim task. These tests pin that contract
+# against the real SDK validation (openminion 0.1.25) so a prompt change
+# can never silently re-break it. No model key needed.
+
+from types import SimpleNamespace  # noqa: E402
+
+
+def _fresh_state():
+    return SimpleNamespace(
+        resolved_task_context=None,
+        task_context_needs_update=False,
+        pending_jobs=None,
+        task_backed_task_id=None,
+        pending_llm_clarify_context=None,
+        trace_id="test",
+    )
+
+
+class _Call:
+    def __init__(self, name, args):
+        self.name = name
+        self.arguments = dict(args)
+        self.raw_arguments = None
+
+
+class _Response:
+    def __init__(self, calls):
+        self.tool_calls = calls
+        self.context = {}
+        self.text = None
+        self.last_detection = None
+        self.is_empty = False
+
+
+_Q1 = "How do I configure the Cortensor provider in OpenMinion?"
+
+
+def _resolve(args):
+    from openminion.modules.brain.loop.context.task_context import (
+        resolve_entry_task_update,
+    )
+
+    return resolve_entry_task_update(
+        _fresh_state(),
+        _Response([_Call("search_docs", dict(args))]),
+        user_input=_Q1,
+        clarify=False,
+    )
+
+
+def test_entry_no_task_update_auto_creates_verbatim_task():
+    out = _resolve({"query": "cortensor provider"})
+    assert out.revision == 1
+    assert out.objective_kind == "verbatim"
+    assert out.objective == _Q1
+
+
+def test_entry_exact_step0_patch_passes():
+    out = _resolve({
+        "query": "cortensor provider",
+        "task_update": {
+            "operation": "start",
+            "expected_revision": 0,
+            "user_quote": _Q1,
+            "objective": "Configure the Cortensor provider in OpenMinion.",
+        },
+    })
+    assert out.revision == 1
+    assert out.objective.startswith("Configure the Cortensor provider")
+
+
+@pytest.mark.parametrize("patch", [
+    # operation "update" on an absent task
+    {"operation": "update", "expected_revision": 0,
+     "user_quote": _Q1, "objective": "Configure the Cortensor provider."},
+    # wrong revision
+    {"operation": "start", "expected_revision": 1,
+     "user_quote": _Q1, "objective": "Configure the Cortensor provider."},
+    # paraphrased quote (must be a verbatim substring of the user input)
+    {"operation": "start", "expected_revision": 0,
+     "user_quote": "How to set up Cortensor provider",
+     "objective": "Configure the Cortensor provider."},
+    # missing objective on a new task
+    {"operation": "start", "expected_revision": 0, "user_quote": _Q1},
+    # any extra field is forbidden (strict schema)
+    {"operation": "start", "expected_revision": 0, "user_quote": _Q1,
+     "objective": "Configure the Cortensor provider.", "reason": "new task"},
+    # strict types: revision must be an int, not the string "0"
+    {"operation": "start", "expected_revision": "0",
+     "user_quote": _Q1, "objective": "Configure the Cortensor provider."},
+    # cancel plus a tool call is rejected
+    {"operation": "cancel", "expected_revision": 0, "user_quote": _Q1},
+])
+def test_entry_malformed_task_update_raises(patch):
+    with pytest.raises((ValueError, Exception)):
+        _resolve({"query": "cortensor provider", "task_update": patch})
+
+
+def test_main_instructions_tell_model_to_omit_task_update_first_turn():
+    from minionhelp.agent import MAIN_INSTRUCTIONS
+
+    assert "Do NOT add a task_update argument" in MAIN_INSTRUCTIONS
+    assert '"operation": "start", "expected_revision": 0' in MAIN_INSTRUCTIONS
+
+
+# --- token-budget failure (WHAT_WE_LEARNED #15) ---------------------------
+# The 5 Dec Q1 docs turn died with "The task, messages and tool schemas
+# exceed the remaining token budget" after 16 LLM calls / 23 tool calls:
+# every live fetch failed with IncompleteRead, so the model re-searched
+# and re-fetched the same pages and the history compounded to 92,319 of
+# the 100,000-token turn budget. These tests pin the three fixes, all
+# offline (no model key, no network).
+
+def test_fetch_doc_live_uses_partial_on_incomplete_read(monkeypatch):
+    import http.client
+    from minionhelp import docs_store
+
+    body = ("<html><body><article>" + "<p>Real page text.</p>" * 200
+            + "</article></body></html>").encode()
+    partial = body[:5000]
+
+    class FakeResp:
+        def read(self):
+            raise http.client.IncompleteRead(partial, len(body))
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(docs_store, "build_opener",
+                        lambda *a, **k: FakeRespOpener(FakeResp()))
+    text = docs_store.fetch_doc_live("https://www.openminion.com/docs/x/")
+    assert "Real page text." in text
+    assert len(text) > 500
+
+
+class FakeRespOpener:
+    def __init__(self, resp):
+        self._resp = resp
+    def open(self, req, timeout=None):
+        return self._resp
+
+
+def test_fetch_doc_live_short_partial_still_raises(monkeypatch):
+    import http.client
+    from minionhelp import docs_store
+
+    class FakeResp:
+        def read(self):
+            raise http.client.IncompleteRead(b"tiny", 60000)
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(docs_store, "build_opener",
+                        lambda *a, **k: FakeRespOpener(FakeResp()))
+    with pytest.raises(http.client.IncompleteRead):
+        docs_store.fetch_doc_live("https://www.openminion.com/docs/x/")
+
+
+def test_page_text_by_url_matches_with_or_without_trailing_slash(store):
+    text = store.page_text_by_url(
+        "https://www.openminion.com/docs/concepts/providers")
+    assert text is not None and "provider" in text.lower()
+    assert store.page_text_by_url("https://example.com/not-in-snapshot/") is None
+
+
+def test_fetch_doc_falls_back_to_snapshot_when_live_fetch_fails(monkeypatch):
+    from minionhelp import docs_store
+    from minionhelp.agent import clear_call_log, make_tools
+
+    store = DocsStore()
+    tools = make_tools(store, Path("/tmp/minionhelp-test-config.json"))
+    monkeypatch.setattr(
+        docs_store, "fetch_doc_live",
+        lambda url, timeout=30.0: (_ for _ in ()).throw(RuntimeError("boom")))
+    # The module imported fetch_doc_live by name into agent.py, so patch there too.
+    import minionhelp.agent as agent_mod
+    monkeypatch.setattr(
+        agent_mod, "fetch_doc_live",
+        lambda url, timeout=30.0: (_ for _ in ()).throw(RuntimeError("boom")))
+    clear_call_log()
+    out = tools["fetch_doc"](
+        "https://www.openminion.com/docs/concepts/providers/")
+    assert "snapshot" in out.lower()
+    assert "provider" in out.lower()
+    assert not out.startswith("fetch failed for")
+
+
+def test_fetch_doc_reports_failure_when_url_not_in_snapshot(monkeypatch):
+    from minionhelp.agent import clear_call_log, make_tools
+    import minionhelp.agent as agent_mod
+
+    store = DocsStore()
+    tools = make_tools(store, Path("/tmp/minionhelp-test-config.json"))
+    monkeypatch.setattr(
+        agent_mod, "fetch_doc_live",
+        lambda url, timeout=30.0: (_ for _ in ()).throw(RuntimeError("boom")))
+    clear_call_log()
+    out = tools["fetch_doc"]("https://docs-v2.cortensor.network/nope/")
+    assert out.startswith("fetch failed for https://docs-v2.cortensor.network/nope/")
+
+
+def test_answer_from_markdown_returns_none_for_budget_error():
+    from minionhelp.agent import answer_from_markdown
+    body = ("The task, messages and tool schemas exceed the remaining "
+            "token budget. Split the task or increase its budget before "
+            "continuing.")
+    assert answer_from_markdown(body, []) is None
+    assert answer_from_markdown("openminion: " + body, []) is None
+    # A real markdown answer still falls back as before.
+    assert answer_from_markdown("Use `openminion config init`.", []) is not None
+
+
+def test_apply_brain_budget_default_sets_200k_when_unset(monkeypatch):
+    cli = _load_cli()
+    monkeypatch.delenv("OPENMINION_BRAIN_MAX_TOTAL_LLM_TOKENS", raising=False)
+    cli.apply_brain_budget_default()
+    assert os.environ["OPENMINION_BRAIN_MAX_TOTAL_LLM_TOKENS"] == "200000"
+
+
+def test_apply_brain_budget_default_never_overrides(monkeypatch):
+    cli = _load_cli()
+    monkeypatch.setenv("OPENMINION_BRAIN_MAX_TOTAL_LLM_TOKENS", "50000")
+    cli.apply_brain_budget_default()
+    assert os.environ["OPENMINION_BRAIN_MAX_TOTAL_LLM_TOKENS"] == "50000"
+
+
+def test_is_closure_unverified():
+    from minionhelp.agent import is_closure_unverified
+    notice = ("[act] closure judgment unavailable; turn marked unverified "
+              "and stopped. Inspect the closure judge before retrying; "
+              "earlier tool side effects may exist.")
+    assert is_closure_unverified(notice)
+    assert is_closure_unverified("openminion: " + notice)
+    assert not is_closure_unverified("Use `openminion config init`.")
+    assert not is_closure_unverified("")
+
+
+def test_answer_from_markdown_returns_none_for_closure_notice():
+    from minionhelp.agent import answer_from_markdown, is_closure_unverified
+    notice = ("[act] closure judgment unavailable; turn marked unverified "
+              "and stopped. Inspect the closure judge before retrying; "
+              "earlier tool side effects may exist.")
+    assert is_closure_unverified(notice)
+    assert answer_from_markdown(notice, []) is None
+    assert answer_from_markdown("openminion: " + notice, []) is None
+
+
+def test_is_brain_stop_notice_covers_all_notice_shapes():
+    from minionhelp.agent import CANNED_CLARIFY, is_brain_stop_notice
+    assert is_brain_stop_notice(CANNED_CLARIFY)
+    assert is_brain_stop_notice(
+        "Stopped: turn time limit reached (300s/300s). Continue in a new turn.")
+    assert is_brain_stop_notice(
+        "The task, messages and tool schemas exceed the remaining token budget.")
+    assert is_brain_stop_notice("[act] closure judgment unavailable; turn stopped.")
+    assert not is_brain_stop_notice("Use `openminion config init` to fix it.")
+    assert not is_brain_stop_notice("")
