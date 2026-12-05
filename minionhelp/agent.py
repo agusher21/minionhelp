@@ -343,6 +343,21 @@ def ensure_config(provider: str, model: str = "", timeout_seconds: int = 300,
 # Tools
 # ---------------------------------------------------------------------------
 
+# Docs-exploration cap: at most this many search_docs + fetch_doc calls
+# per turn (one agent instance). See make_tools for the evidence.
+DOCS_CALL_CAP = 8
+
+# Returned instead of a search/fetch once the cap fires. Short and
+# constant, so turn history stops growing; directive, so the model
+# answers from what it already has instead of issuing a 9th lookup.
+DOCS_CAP_NUDGE = (
+    "Docs-lookup cap reached (8 calls this turn). Do not call search_docs "
+    "or fetch_doc again. Answer now from the pages and snippets you "
+    "already have, citing their URLs. If the material does not cover part "
+    "of the question, say so in open_questions instead of searching more."
+)
+
+
 # Per-turn log of the docs tools the agent actually called. The CLI reads it
 # after a turn to rebuild citations when the model returns markdown instead
 # of the typed Answer (see answer_from_markdown). Cleared at the start of
@@ -357,6 +372,30 @@ def clear_call_log() -> None:
 def make_tools(store: DocsStore, config_path: Path):
     """Build MinionHelp's tool set bound to one docs store + config path."""
 
+    # Docs-exploration cap (WHAT_WE_LEARNED #16): the act loop can issue
+    # new searches forever. Session-DB forensics on the 5 Dec Q1 turns
+    # (tool.call.requested events): the good turn (demo-q1fix, full answer
+    # written, died only at the closure gate) used exactly 8 docs calls
+    # (3 search_docs + 5 fetch_doc, 5 distinct pages); the spin turn
+    # (demo-q1fix2-r1) used 34 (21 new searches, 10 distinct pages) and
+    # re-hit the 200k budget guard; the 10:42 budget-death turn used 22.
+    # So the cap is 8 — it preserves a good turn exactly and cuts a spin
+    # at less than a quarter of its length. A page-count cap would NOT
+    # work: the good turn fetched 5 distinct pages, so "3+ pages" would
+    # break good turns. The counter is closure-local: make_tools runs
+    # once per agent build, and the CLI builds a fresh agent per attempt,
+    # so each attempt (and each retry) gets a fresh cap. check_version /
+    # check_config / draft_issue are not exploration and are not counted.
+    # A capped call returns the nudge and is NOT logged: the nudge is a
+    # control signal, not a retrieval, and must never become a citation
+    # quote in answer_from_markdown. The nudge is short and constant, so
+    # turn history stops growing once the cap fires.
+    docs_calls = {"count": 0}
+
+    def _docs_call_allowed() -> bool:
+        docs_calls["count"] += 1
+        return docs_calls["count"] <= DOCS_CALL_CAP
+
     @tool(min_scope="READ_ONLY", idempotent=True)
     def search_docs(query: str) -> str:
         """Search the local OpenMinion + Cortensor docs snapshot for a topic.
@@ -364,6 +403,8 @@ def make_tools(store: DocsStore, config_path: Path):
         Returns the top matching pages as JSON: id, url, title, score and
         a snippet. Use this FIRST for any how-to or what-is question.
         """
+        if not _docs_call_allowed():
+            return DOCS_CAP_NUDGE
         hits = store.search(query, top_n=5)
         CALL_LOG.append({"tool": "search_docs", "query": query, "hits": hits})
         if not hits:
@@ -381,6 +422,8 @@ def make_tools(store: DocsStore, config_path: Path):
         make the model re-search and re-fetch the same pages until the
         turn blew its token budget (WHAT_WE_LEARNED #15).
         """
+        if not _docs_call_allowed():
+            return DOCS_CAP_NUDGE
         try:
             text = fetch_doc_live(url)
         except Exception as exc:  # noqa: BLE001 - surfaced to the model
@@ -495,6 +538,9 @@ Workflow for every question:
    session use operation "update" with the revision from the CURRENT TASK
    message instead of "start".
 1. Call search_docs FIRST with the question's key terms. Read the snippets.
+   You have at most 8 search/fetch calls per turn — after that the tools
+   tell you to answer from what you already have, so spend them on the
+   most relevant pages first.
 2. Call fetch_doc on the most relevant page for exact wording when the
    answer needs detail or when the snapshot may be stale.
 3. Call check_version / check_config when the question is about setup,

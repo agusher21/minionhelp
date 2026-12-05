@@ -416,6 +416,52 @@ phase), so the video retry may want Groq 120b once its quota resets.
 Until the spin cap lands, the 6 Dec 07:30 video retry can still burn a
 whole turn on one question.
 
+### 16. The spin cap works — but the closure judge on DeepSeek fails Q1 reliably, and it is now the blocker
+
+**Threshold evidence (5 Dec, `tool.call.requested` events in the
+session DB):** the good Q1 turn (`demo-q1fix`, full answer written,
+died only at the closure gate) used exactly 8 docs calls (3
+`search_docs` + 5 `fetch_doc`, 5 distinct pages); the spin turn
+(`demo-q1fix2-r1`) used 34 (21 new searches, 10 distinct pages); the
+10:42 budget-death turn used 22 (10 search + 12 fetch). So the cap is
+8 docs calls per turn — it preserves a good turn exactly and cuts a
+spin at less than a quarter of its length. A page-count cap would NOT
+work: the good turn fetched 5 distinct pages, so "3+ pages" would break
+good turns. `check_version` / `check_config` / `draft_issue` are not
+exploration and are not counted.
+
+**Fix applied 5 Dec (code + tests, 68/68 green):**
+(a) `DOCS_CALL_CAP = 8` in `minionhelp/agent.py`: a closure-local
+counter in `make_tools` (fresh per agent build, so each CLI attempt
+and retry gets a fresh cap); the 9th `search_docs` / `fetch_doc` call
+returns a short constant nudge ("Docs-lookup cap reached... Answer now
+from the pages and snippets you already have") instead of new
+material, and is NOT logged to `CALL_LOG` (a nudge must never become
+a citation quote). Turn history stops growing once the cap fires.
+(b) One line in `MAIN_INSTRUCTIONS` step 1 tells the model about the
+8-call budget up front so it spends the calls on the most relevant
+pages first.
+
+**Live verification (SandBase, funded key, 1 CLI run = 3 attempts,
+fresh session `demo-q1cap`, --verify 1): Q1 did NOT pass.**
+Attempt 1: 9 docs calls (cap fired on the 9th), 12 LLM calls, 57,486
+tokens, full answer written — closure gate failed again → CLI retry.
+Attempt 2: canned task-context clarify at entry (0 tool calls, 3 LLM
+calls, 4,162 tokens) → CLI retry. Attempt 3: 8 docs calls (exactly at
+the cap), 11 LLM calls, 57,723 tokens — ended with the closure notice
+as raw text, `answer_from_markdown` correctly returned None, CLI exit
+1, no answer. No budget-guard trip in any attempt (max ~58k tokens vs
+the 200k cap; compare the 34-call spin at 183,649). The cap does its
+job; it does not fix the judge.
+**Open (not fixed):** the closure judge failed 3/3 on DeepSeek V4.1
+Flash for Q1 in this run (5/5 counting round 1), while Groq
+`openai/gpt-oss-120b` completed Q1 turns on 4 Dec. The judge's
+structured-output call is model-dependent. There is no CLI-side fix
+for the judge itself — its prompt and call live in the SDK; MinionHelp
+can only retry the turn (already does, 3 attempts) or switch models.
+Next step: try Groq 120b at the 6 Dec 07:30 video retry (quota resets
+07:00 WIB). Q2 was not run — it is conditioned on Q1 passing.
+
 ## Model benchmark (docs question, same question, `--verify 1`)
 
 | Model (provider) | Result | Wall time |

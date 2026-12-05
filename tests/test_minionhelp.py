@@ -635,3 +635,105 @@ def test_is_brain_stop_notice_covers_all_notice_shapes():
     assert is_brain_stop_notice("[act] closure judgment unavailable; turn stopped.")
     assert not is_brain_stop_notice("Use `openminion config init` to fix it.")
     assert not is_brain_stop_notice("")
+
+
+# --- docs-exploration cap (WHAT_WE_LEARNED #16) ---------------------------
+
+def _fresh_tools():
+    from minionhelp.agent import make_tools
+    return make_tools(DocsStore(), Path("/tmp/minionhelp-test-config.json"))
+
+
+def test_docs_cap_nudges_after_eight_calls():
+    # Evidence: the good Q1 turn used exactly 8 docs calls (3 search + 5
+    # fetch); the spin turn used 34. The 9th call gets the nudge, not
+    # new material. Each test builds its own tools: the cap counter is
+    # per agent instance, and the shared module fixture must not be
+    # polluted by other tests' calls.
+    from minionhelp.agent import DOCS_CALL_CAP, DOCS_CAP_NUDGE, clear_call_log
+
+    assert DOCS_CALL_CAP == 8
+    tools = _fresh_tools()
+    clear_call_log()
+    for i in range(8):
+        out = tools["search_docs"](f"configure provider {i}")
+        assert DOCS_CAP_NUDGE not in out
+        assert "hits" in out
+    assert tools["search_docs"]("one more query") == DOCS_CAP_NUDGE
+    assert tools["fetch_doc"](
+        "https://www.openminion.com/docs/concepts/providers/") == DOCS_CAP_NUDGE
+
+
+def test_docs_cap_does_not_fire_below_threshold():
+    from minionhelp.agent import DOCS_CAP_NUDGE
+
+    tools = _fresh_tools()
+    for i in range(7):
+        out = tools["search_docs"](f"configure provider {i}")
+        assert DOCS_CAP_NUDGE not in out
+    # The 8th call is still a real lookup.
+    out = tools["search_docs"]("configure provider final")
+    assert DOCS_CAP_NUDGE not in out
+    assert "hits" in out
+
+
+def test_docs_cap_counts_search_and_fetch_together(monkeypatch):
+    # Mixed exploration counts against one cap: 5 searches + 3 fetches
+    # exhaust it, so the next fetch is nudged even though only 3 fetches
+    # ran. fetch_doc_live is stubbed so no network is hit.
+    import minionhelp.agent as agent_mod
+    from minionhelp.agent import DOCS_CAP_NUDGE, clear_call_log
+
+    monkeypatch.setattr(
+        agent_mod, "fetch_doc_live",
+        lambda url, timeout=30.0: "Providers page text.")
+    tools = _fresh_tools()
+    clear_call_log()
+    for i in range(5):
+        tools["search_docs"](f"configure provider {i}")
+    for _ in range(3):
+        tools["fetch_doc"](
+            "https://www.openminion.com/docs/concepts/providers/")
+    assert tools["fetch_doc"](
+        "https://www.openminion.com/docs/getting-started/configuration/"
+    ) == DOCS_CAP_NUDGE
+    assert tools["search_docs"]("another query") == DOCS_CAP_NUDGE
+
+
+def test_docs_cap_ignores_non_docs_tools():
+    # check_version / check_config / draft_issue are not exploration and
+    # must not consume the cap: 5 of each, then 8 docs calls still work.
+    from minionhelp.agent import DOCS_CAP_NUDGE
+
+    tools = _fresh_tools()
+    for _ in range(5):
+        tools["check_version"]()
+        tools["check_config"]()
+        tools["draft_issue"]("t", "b")
+    for i in range(8):
+        out = tools["search_docs"](f"configure provider {i}")
+        assert DOCS_CAP_NUDGE not in out
+
+
+def test_docs_cap_capped_calls_are_not_logged():
+    # A capped call is a control signal, not a retrieval: it must not
+    # append to CALL_LOG, or the nudge text could leak into citations
+    # as a "quote" via answer_from_markdown.
+    from minionhelp.agent import CALL_LOG, DOCS_CAP_NUDGE, clear_call_log
+
+    tools = _fresh_tools()
+    clear_call_log()
+    for i in range(8):
+        tools["search_docs"](f"configure provider {i}")
+    logged = len(CALL_LOG)
+    assert logged == 8
+    assert tools["search_docs"]("one more query") == DOCS_CAP_NUDGE
+    assert tools["fetch_doc"](
+        "https://www.openminion.com/docs/concepts/providers/") == DOCS_CAP_NUDGE
+    assert len(CALL_LOG) == logged
+
+
+def test_main_instructions_mention_docs_call_cap():
+    from minionhelp.agent import MAIN_INSTRUCTIONS
+
+    assert "at most 8 search/fetch calls" in MAIN_INSTRUCTIONS
