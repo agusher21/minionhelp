@@ -737,3 +737,139 @@ def test_main_instructions_mention_docs_call_cap():
     from minionhelp.agent import MAIN_INSTRUCTIONS
 
     assert "at most 8 search/fetch calls" in MAIN_INSTRUCTIONS
+
+
+# --- clarify-answer fix (WHAT_WE_LEARNED #17) ------------------------------
+# The canned clarify is the SDK asking the user to restate the task; the
+# SDK stores the clarify context and designs the NEXT turn of the SAME
+# session to answer it. The CLI must answer in-session once before
+# falling back to a fresh session. These tests pin that with fake agents
+# (no model key needed).
+
+
+def test_build_clarify_restatement_quotes_question_verbatim():
+    from minionhelp.agent import build_clarify_restatement
+
+    restated = build_clarify_restatement(_Q1)
+    assert _Q1 in restated
+    assert "The current task is:" in restated
+    assert "Required conditions:" in restated
+    assert "cited" in restated and "JSON object" in restated
+
+
+class _FakeRunResult:
+    def __init__(self, output):
+        self.output = output
+        self.text = ""
+        self.run_state = "completed"
+        self.session_id = "minionhelp-test"
+        self.thread_id = None
+
+
+class _FakeAgent:
+    """Scripted agent: each run_stream pops ("clarify",) or ("answer", ans)."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls = []
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def run_stream(self, message, **kwargs):
+        from openminion import AgentOutputValidationError
+
+        from minionhelp.agent import CANNED_CLARIFY
+
+        self.calls.append(message)
+        kind, payload = self.script.pop(0)
+        if kind == "clarify":
+            raise AgentOutputValidationError(
+                "Reply did not validate", raw_text=CANNED_CLARIFY)
+        return _FakeRunResult(payload)
+
+    def run(self, *a, **k):
+        raise AssertionError("no approval resume expected in these tests")
+
+    def close(self):
+        self.closed = True
+
+
+def _fake_ask_args():
+    import argparse
+
+    return argparse.Namespace(
+        provider="groq", model="openai/gpt-oss-120b", user="demo-q1",
+        timeout=300.0, verify=0, question=_Q1)
+
+
+def _patch_ask_deps(monkeypatch, cli, agents):
+    """Point cmd_ask at scripted fake agents; no keys, no disk, no network."""
+    from pathlib import Path
+
+    built = []
+
+    def fake_build_agent(**kwargs):
+        agent = agents.pop(0)
+        built.append(agent)
+        return agent
+
+    monkeypatch.setattr(cli, "build_agent", fake_build_agent)
+    monkeypatch.setattr(cli, "ensure_config", lambda *a, **k: Path("/tmp/fake"))
+    monkeypatch.setattr(cli, "verify_citations", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "DocsStore", lambda: object())
+    monkeypatch.setattr(cli.auth, "ensure_provider_key",
+                        lambda provider: "surrogate")
+    return built
+
+
+def _good_answer():
+    return Answer(answer="Use openminion config init.",
+                  citations=[], confidence=0.9, open_questions=[])
+
+
+def test_cmd_ask_answers_clarify_in_session(monkeypatch, capsys):
+    cli = _load_cli()
+    agent = _FakeAgent([("clarify", None), ("answer", _good_answer())])
+    built = _patch_ask_deps(monkeypatch, cli, [agent])
+
+    assert cli.cmd_ask(_fake_ask_args()) == 0
+    # One agent, two turns in the SAME session: question, then restatement.
+    assert built == [agent]
+    assert len(agent.calls) == 2
+    assert agent.calls[0] == _Q1
+    from minionhelp.agent import build_clarify_restatement
+
+    assert agent.calls[1] == build_clarify_restatement(_Q1)
+    assert "Use openminion config init." in capsys.readouterr().out
+
+
+def test_cmd_ask_second_clarify_goes_to_fresh_session(monkeypatch):
+    cli = _load_cli()
+    first = _FakeAgent([("clarify", None), ("clarify", None)])
+    second = _FakeAgent([("answer", _good_answer())])
+    built = _patch_ask_deps(monkeypatch, cli, [first, second])
+
+    assert cli.cmd_ask(_fake_ask_args()) == 0
+    assert built == [first, second]
+    # First session tried the question AND the in-session restatement,
+    # then the CLI moved on; the fresh session got the original question.
+    assert len(first.calls) == 2
+    assert first.calls[0] == _Q1
+    assert second.calls == [_Q1]
+
+
+def test_cmd_ask_clarify_everywhere_fails(monkeypatch):
+    cli = _load_cli()
+    agents = [_FakeAgent([("clarify", None), ("clarify", None)])
+              for _ in range(3)]
+    built = _patch_ask_deps(monkeypatch, cli, list(agents))
+
+    assert cli.cmd_ask(_fake_ask_args()) == 1
+    assert built == agents
+    # Every session got exactly two turns: the question + one restatement.
+    assert all(len(agent.calls) == 2 for agent in agents)

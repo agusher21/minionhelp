@@ -121,11 +121,48 @@ def _on_delta(_event: object) -> None:
     sys.stderr.flush()
 
 
-def cmd_ask(args: argparse.Namespace) -> int:
+def _run_turn(agent, message: str, args: argparse.Namespace):
+    """Run one turn and classify the outcome.
+
+    Returns (kind, result, raw): kind "ok" carries the AgentRunResult;
+    "clarify" / "closure" / "validation" carry the raw reply text that
+    failed output validation; "provider" / "timeout" carry the failure
+    message. Provider and timeout failures are classified here (not
+    raised) so the caller handles every outcome in one place.
+    """
     from openminion import AgentOutputValidationError, ProviderError, TurnTimeoutError
+    from minionhelp.agent import is_canned_clarify, is_closure_unverified
+
+    try:
+        result = agent.run_stream(
+            message,
+            timeout_seconds=args.timeout,
+            approval_callback=_approval_prompt,
+            on_delta=_on_delta,
+        )
+    except ProviderError as exc:
+        sys.stderr.write("\n")
+        return ("provider", None, f"{exc.code}: {exc.message}")
+    except TurnTimeoutError as exc:
+        sys.stderr.write("\n")
+        return ("timeout", None, str(exc))
+    except AgentOutputValidationError as exc:
+        sys.stderr.write("\n")
+        raw = exc.raw_text or ""
+        if is_canned_clarify(raw):
+            return ("clarify", None, raw)
+        if is_closure_unverified(raw):
+            return ("closure", None, raw)
+        return ("validation", None, raw)
+    sys.stderr.write("\n")
+    return ("ok", result, "")
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
     from minionhelp.agent import (
-        Answer, answer_from_markdown, clear_call_log, CALL_LOG, is_canned_clarify,
-        is_brain_stop_notice, is_closure_unverified, strip_agent_prefix,
+        Answer, answer_from_markdown, build_clarify_restatement,
+        clear_call_log, CALL_LOG, is_brain_stop_notice, is_closure_unverified,
+        strip_agent_prefix,
     )
 
     store = DocsStore()
@@ -141,12 +178,18 @@ def cmd_ask(args: argparse.Namespace) -> int:
           f"key={key_source} session=minionhelp-{args.user}", file=sys.stderr)
 
     # Up to two automatic retries, each in a fresh session, when the brain
-    # replaces the answer with its canned task-context clarify
-    # (WHAT_WE_LEARNED #7) or fail-closes at the closure gate because the
-    # judge did not return structured output (WHAT_WE_LEARNED #15).
-    # Both failures are nondeterministic — a fresh session sometimes
-    # lands, and on 4 Dec qwen needed the second retry (two canned
-    # clarifies in a row) before a real answer came back.
+    # fail-closes at the closure gate because the judge did not return
+    # structured output (WHAT_WE_LEARNED #15). That failure is
+    # nondeterministic — a fresh session sometimes lands.
+    #
+    # The canned task-context clarify is handled DIFFERENTLY
+    # (WHAT_WE_LEARNED #17): the SDK stores the clarify context and
+    # designs the NEXT turn of the SAME session to answer it, so the CLI
+    # first restates the task + required conditions in-session (once per
+    # session). Only if the restatement clarifies again does it fall back
+    # to a fresh session. A fresh session on the first clarify just
+    # re-rolls the same entry dice — it failed 3/3 on both DeepSeek and
+    # Groq 120b on 5–6 Dec.
     answer: Answer | None = None
     result = None
     fallback_used = False
@@ -158,96 +201,102 @@ def cmd_ask(args: argparse.Namespace) -> int:
         )
         try:
             with agent:
-                try:
-                    result = agent.run_stream(
-                        args.question,
-                        timeout_seconds=args.timeout,
-                        approval_callback=_approval_prompt,
-                        on_delta=_on_delta,
-                    )
-                except ProviderError as exc:
-                    print(f"\nprovider failed: {exc.code}: {exc.message}",
+                kind, result, raw = _run_turn(agent, args.question, args)
+                if kind == "provider":
+                    print(f"\nprovider failed: {raw}", file=sys.stderr)
+                    return 1
+                if kind == "timeout":
+                    print(f"\nturn timed out: {raw}", file=sys.stderr)
+                    return 1
+                if kind == "clarify":
+                    print("[clarify-answer] brain asked for the task and "
+                          "its required conditions — restating them in this "
+                          "session instead of starting a fresh one.",
                           file=sys.stderr)
-                    return 1
-                except TurnTimeoutError as exc:
-                    print(f"\nturn timed out: {exc}", file=sys.stderr)
-                    return 1
-                except AgentOutputValidationError as exc:
-                    sys.stderr.write("\n")
-                    raw = exc.raw_text or ""
-                    if is_canned_clarify(raw) and attempt < 2:
-                        print(f"[retry] brain replaced the answer with its "
-                              "canned task-context clarify — retrying in a "
-                              f"fresh session (attempt {attempt + 2} of 3).",
-                              file=sys.stderr)
-                        continue
-                    if is_closure_unverified(raw) and attempt < 2:
-                        print("[retry] closure judge did not return "
-                              "structured output — retrying in a fresh "
-                              f"session (attempt {attempt + 2} of 3).",
-                              file=sys.stderr)
-                        continue
-                    fallback = answer_from_markdown(raw, CALL_LOG)
-                    if fallback is None:
-                        print("\nmodel reply did not validate as a typed "
-                              "Answer, and no usable answer text came back.",
-                              file=sys.stderr)
-                        print(f"raw text: {raw}", file=sys.stderr)
+                    kind, result, raw = _run_turn(
+                        agent, build_clarify_restatement(args.question), args)
+                    if kind == "provider":
+                        print(f"\nprovider failed: {raw}", file=sys.stderr)
                         return 1
-                    print("\n[fallback] model returned markdown, not the "
-                          "Answer JSON — rebuilding the answer from the "
-                          "reply + the docs the agent actually fetched.",
-                          file=sys.stderr)
-                    answer = fallback
-                    fallback_used = True
-                    break
-                sys.stderr.write("\n")
-                print(f"[run] state={result.run_state} "
-                      f"session={result.session_id}", file=sys.stderr)
-                # Canonical thread-resume path: a run paused for approval
-                # carries a non-completed run_state and a thread id.
-                if (result.thread_id and result.run_state
-                        and result.run_state.lower() not in
-                        ("completed", "done", "settled", "success")):
-                    print("\n[pending approval] The run paused for a decision:")
-                    print(result.text)
-                    try:
-                        decision = input("Allow this exact action? [yes/no] ").strip()
-                    except EOFError:
-                        decision = "no"
-                    resolved = agent.run(decision, thread_id=result.thread_id,
-                                         timeout_seconds=args.timeout,
-                                         approval_callback=_approval_prompt)
-                    print(f"[run] resolved state={resolved.run_state}",
-                          file=sys.stderr)
-                    result = resolved
-                if isinstance(result.output, Answer):
-                    answer = result.output
-                else:
-                    raw_text = result.text or ""
-                    if is_closure_unverified(raw_text) and attempt < 2:
-                        print("[retry] closure judge did not return "
-                              "structured output — retrying in a fresh "
-                              f"session (attempt {attempt + 2} of 3).",
-                              file=sys.stderr)
+                    if kind == "timeout":
+                        print(f"\nturn timed out: {raw}", file=sys.stderr)
+                        return 1
+                    if kind == "clarify" and attempt < 2:
+                        print("[retry] the restatement clarified again — "
+                              "retrying in a fresh session "
+                              f"(attempt {attempt + 2} of 3).", file=sys.stderr)
                         continue
-                    fallback = answer_from_markdown(raw_text, CALL_LOG)
-                    if fallback is None:
-                        if is_brain_stop_notice(raw_text):
-                            print("error: turn failed: "
-                                  f"{strip_agent_prefix(raw_text)[:200]}",
-                                  file=sys.stderr)
-                            return 1
-                        print("warning: model did not return a typed Answer; "
-                              "showing raw text", file=sys.stderr)
-                        print("\n=== Answer (raw) ===")
-                        print(result.text)
-                        return 0
-                    print("\n[fallback] result was not a typed Answer — "
-                          "rebuilding from the reply + fetched docs.",
+                if kind == "closure" and attempt < 2:
+                    print("[retry] closure judge did not return "
+                          "structured output — retrying in a fresh "
+                          f"session (attempt {attempt + 2} of 3).",
                           file=sys.stderr)
-                    answer = fallback
-                    fallback_used = True
+                    continue
+                if kind == "ok":
+                    print(f"[run] state={result.run_state} "
+                          f"session={result.session_id}", file=sys.stderr)
+                    # Canonical thread-resume path: a run paused for approval
+                    # carries a non-completed run_state and a thread id.
+                    if (result.thread_id and result.run_state
+                            and result.run_state.lower() not in
+                            ("completed", "done", "settled", "success")):
+                        print("\n[pending approval] The run paused for a decision:")
+                        print(result.text)
+                        try:
+                            decision = input("Allow this exact action? [yes/no] ").strip()
+                        except EOFError:
+                            decision = "no"
+                        resolved = agent.run(decision, thread_id=result.thread_id,
+                                             timeout_seconds=args.timeout,
+                                             approval_callback=_approval_prompt)
+                        print(f"[run] resolved state={resolved.run_state}",
+                              file=sys.stderr)
+                        result = resolved
+                    if isinstance(result.output, Answer):
+                        answer = result.output
+                    else:
+                        raw_text = result.text or ""
+                        if is_closure_unverified(raw_text) and attempt < 2:
+                            print("[retry] closure judge did not return "
+                                  "structured output — retrying in a fresh "
+                                  f"session (attempt {attempt + 2} of 3).",
+                                  file=sys.stderr)
+                            continue
+                        fallback = answer_from_markdown(raw_text, CALL_LOG)
+                        if fallback is None:
+                            if is_brain_stop_notice(raw_text):
+                                print("error: turn failed: "
+                                      f"{strip_agent_prefix(raw_text)[:200]}",
+                                      file=sys.stderr)
+                                return 1
+                            print("warning: model did not return a typed Answer; "
+                                  "showing raw text", file=sys.stderr)
+                            print("\n=== Answer (raw) ===")
+                            print(result.text)
+                            return 0
+                        print("\n[fallback] result was not a typed Answer — "
+                              "rebuilding from the reply + fetched docs.",
+                              file=sys.stderr)
+                        answer = fallback
+                        fallback_used = True
+                    break
+                # Validation failure with no usable fallback: the turn
+                # produced no answer (canned clarify on the last attempt,
+                # closure on the last attempt, or another validation
+                # failure). The markdown fallback is the last resort.
+                fallback = answer_from_markdown(raw, CALL_LOG)
+                if fallback is None:
+                    print("\nmodel reply did not validate as a typed "
+                          "Answer, and no usable answer text came back.",
+                          file=sys.stderr)
+                    print(f"raw text: {raw}", file=sys.stderr)
+                    return 1
+                print("\n[fallback] model returned markdown, not the "
+                      "Answer JSON — rebuilding the answer from the "
+                      "reply + the docs the agent actually fetched.",
+                      file=sys.stderr)
+                answer = fallback
+                fallback_used = True
                 break
         finally:
             try:

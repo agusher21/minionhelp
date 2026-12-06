@@ -462,6 +462,55 @@ can only retry the turn (already does, 3 attempts) or switch models.
 Next step: try Groq 120b at the 6 Dec 07:30 video retry (quota resets
 07:00 WIB). Q2 was not run — it is conditioned on Q1 passing.
 
+### 17. The canned clarify is the SDK asking to be answered, not a coin flip — answer it in-session
+
+**Repro:** 6 Dec 07:30 video retry (Groq 120b, fresh session
+`demo-q1g`, quota fresh): Q1 hit the canned task-context clarify on
+attempts 1 and 2, attempt 3 killed mid-turn per plan. Same shape on
+DeepSeek 5 Dec (3/3 clarify/closure failures). The CLI's old response
+was a fresh-session retry — which discards the stored clarify context
+and re-rolls the same entry dice.
+
+**Root cause (read in the SDK, openminion 0.1.25):** the clarify comes
+from `modules/brain/loop/context/task_entry.py` — `resolve_entry_task_update`
+raises `ValueError` when the model's first response carries no valid
+`task_update`, and the brain returns the clarify decision ("I could not
+safely update the task conditions. Please restate the current task and
+its required conditions."). `sync_llm_clarify_context_from_decision`
+(`modules/brain/loop/clarify.py`) then stores a `ClarifyContext`
+(original input + clarify question) in `state.pending_llm_clarify_context`,
+and `clarification_followup_goal` composes the next turn as "Original
+request / Clarification question / Clarification answer" — the SDK is
+designed for the user to answer the clarify in the SAME session.
+`Agent.run_stream` is re-entrant (one `_run_once` per call) and the
+`AgentOutputValidationError` is raised in the API layer AFTER
+`runtime.run_turn` returned, so the runtime turn (and its stored
+clarify context) already completed. One caveat, not yet proven live:
+`process_user_input` clears the pending context on a fresh turn unless
+the run ended in `WAITING_USER` status — if the clarify run did not
+end waiting, the restatement is treated as a fresh turn, which still
+restates the task explicitly and is no worse than a fresh-session retry.
+
+**Fix (CLI, 6 Dec):** on a canned clarify, `cmd_ask` now sends one
+follow-up turn in the SAME session with `build_clarify_restatement`
+(the question verbatim + required conditions: plain-language docs
+answer, every claim cited with URL + exact quote, final answer one
+JSON Answer object). Only if the restatement clarifies again does the
+CLI fall back to a fresh session. 4 new tests (72 total, all passing):
+restatement quotes the question verbatim; a fake agent that clarifies
+once then answers is answered in-session (1 agent, 2 turns, exit 0);
+a fake that clarifies twice moves to a fresh session; clarify
+everywhere still fails cleanly (exit 1). The closure gate (#15/#16) is
+a separate failure mode and is NOT fixed by this.
+
+**Feedback:** the SDK's clarify flow works as designed for a human
+typing the restatement, but nothing in the docs or the `Agent` API
+tells a programmatic caller that a follow-up turn in the same session
+is the intended recovery — the natural reading of a validation error is
+"the turn is dead, start over". A note in the `AgentOutputValidationError`
+docs (or a `clarify_context` field on the error) would save builders
+the fresh-session retry loop.
+
 ## Model benchmark (docs question, same question, `--verify 1`)
 
 | Model (provider) | Result | Wall time |

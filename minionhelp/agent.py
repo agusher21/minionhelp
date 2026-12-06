@@ -122,6 +122,34 @@ def is_canned_clarify(text: str) -> bool:
     return CANNED_CLARIFY in (text or "")
 
 
+def build_clarify_restatement(question: str) -> str:
+    """Restate the task + required conditions after a canned clarify.
+
+    The canned clarify is the SDK literally asking the user to restate
+    the task: the brain stores the clarify context
+    (``pending_llm_clarify_context``) and designs the NEXT turn of the
+    SAME session to answer it — ``clarification_followup_goal`` composes
+    "Original request / Clarification question / Clarification answer"
+    and the decide step carries it as ``pending_conversational_-
+    clarification`` (openminion 0.1.25). Answering in-session is the fix
+    (WHAT_WE_LEARNED #17): a fresh session discards that stored context
+    and just re-rolls the same entry dice, which failed 3/3 on both
+    DeepSeek and Groq 120b on 5–6 Dec. The question is quoted verbatim
+    (the entry contract in step 0 of MAIN_INSTRUCTIONS requires a
+    verbatim user_quote), and the conditions restate what the final
+    answer must be.
+    """
+    q = (question or "").strip()
+    return (
+        f"The current task is: {q}\n"
+        "Required conditions: answer in plain language from the "
+        "OpenMinion/Cortensor docs; every factual claim cited with its "
+        "source URL and an exact quote from that page; the final answer "
+        "must be one JSON object with answer, citations, confidence, "
+        "open_questions, and nothing else."
+    )
+
+
 def strip_agent_prefix(text: str) -> str:
     """Drop the brain's ``openminion: `` reply prefix, if present."""
     text = (text or "").strip()
