@@ -25,8 +25,11 @@ you ──► minionhelp.py ask "how do I configure the Cortensor provider?"
           ├─► draft_issue  (WRITE_SAFE: approval-gated; draft only, never filed)
           ├─► run_stream with live progress; ProviderError / TurnTimeoutError
           │       surfaced, never swallowed
-          ├─► one automatic retry in a fresh session when the brain replaces
-          │       the answer with its canned task-context clarify
+          ├─► one in-session restatement when the brain replaces the
+          │       answer with its canned task-context clarify (the CLI
+          │       answers the clarify in the same session; only if the
+          │       restatement clarifies again does it retry once in a
+          │       fresh session)
           └─► markdown fallback: when the model returns markdown instead of
               the Answer JSON, the CLI rebuilds a structured answer from the
               reply + the docs the agent actually fetched (citations capped
@@ -110,7 +113,7 @@ filed), anything else to deny it. Piping `yes`/`no` on stdin works too.
 ## Tests
 
 ```bash
-pytest tests/ -q   # 36 tests, no model key needed
+pytest tests/ -q   # 72 tests, no model key needed
 ```
 
 ## Docs snapshot
@@ -136,7 +139,7 @@ python scripts/fetch_docs.py
 | `minionhelp/approval.py` | approval decision rule |
 | `docs/` | 42-page docs snapshot + manifest |
 | `scripts/fetch_docs.py` | snapshot fetcher |
-| `tests/` | pytest suite (36 tests, key-free) |
+| `tests/` | pytest suite (72 tests, key-free) |
 | `BUILDING_BLOCKS_TESTED.md` | what was tested, what worked, what did not |
 | `WHAT_WE_LEARNED.md` | findings + actionable product feedback |
 
@@ -148,7 +151,9 @@ python scripts/fetch_docs.py
   failing, and declares it.
 - The brain requires a `task_update` sidecar on tool calls and replaces
   the answer with a canned clarify when it is missing — the models never
-  emit it. The CLI retries once in a fresh session.
+  emit it. The CLI first answers the clarify in the same session with a
+  restatement of the task and its required conditions; only if that
+  restatement clarifies again does it retry in a fresh session.
 - The citation-checker peer itself fails typed validation on most turns,
   so citations are usually left unverified — the quotes are real page
   text, but the checker cannot confirm them.
